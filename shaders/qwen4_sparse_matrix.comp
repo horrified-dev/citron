@@ -16,9 +16,12 @@ layout(push_constant) uniform Params { uint q,k,v,scratch,last,selected,splits,h
 #include "qwen4_kv.glsl"
 #define MAT(U) coopmat<float16_t,gl_ScopeSubgroup,16,16,U>
 #define ACC coopmat<float,gl_ScopeSubgroup,16,16,gl_MatrixUseAccumulator>
+#include "coop_layout.glsl"
 
-// On gfx11 each half-wave holds the same 16 input rows (A) or columns
-// (B). A wave owns 64 channels throughout QK, softmax and PV.
+// A lane holds the input rows (A) or columns (B) of its position in the
+// half-wave, and the K elements that coop_layout.glsl gives it. The eight
+// heads use accumulator rows 0 to 7. A wave owns 64 channels throughout QK,
+// softmax and PV.
 shared float dots[4][8][16], prob[8][16], corr[8], vmax[8], den[8];
 shared uint codes[4][16][17];
 void main() {
@@ -33,8 +36,8 @@ void main() {
 #endif
     MAT(gl_MatrixUseA) q[4];
     [[unroll]] for(uint k=0;k<4;k++) {
-        [[unroll]] for(uint i=0;i<16;i++) {
-            float x=uintBitsToFloat(w[p.q+((token*p.heads+kv*8+min(col,7))*256)+wave*64+k*16+i]);
+        [[unroll]] for(uint i=0;i<COOP_K;i++) {
+            float x=uintBitsToFloat(w[p.q+((token*p.heads+kv*8+min(col,7))*256)+wave*64+k*16+COOP_K_AT(i,lane)]);
             q[k][i]=float16_t(x);
         }
     }
@@ -51,21 +54,21 @@ void main() {
         vec2 vs=unpackHalf2x16(private_words[p.v+at+64+wave]);
         for(uint i=0;i<8;i++) codes[wave][col][(lane/16)*8+i]=private_words[p.v+off+(lane/16)*8+i];
         ACC s=ACC(0.0);
-        float first_dot[4];
+        float first_dot[8];
         [[unroll]] for(uint k=0;k<4;k++) {
             MAT(gl_MatrixUseB) b;
-            [[unroll]] for(uint j=0;j<4;j++) {
-                int bits=int(private_words[p.k+off+k*4+j]);
+            [[unroll]] for(uint j=0;j<COOP_K/4;j++) {
+                int bits=int(private_words[p.k+off+k*4+COOP_K_AT(4*j,lane)/4]);
                 [[unroll]] for(uint i=0;i<4;i++) b[4*j+i]=float16_t(bitfieldExtract(bits,int(i*8),8));
             }
             // Scales vary by cache row and by 32-channel block.
             if(k%2==0) s=ACC(0.0);
             s=coopMatMulAdd(q[k],b,s);
             if(k%2==1) {
-                [[unroll]] for(uint e=0;e<4;e++) {
-                    uint h=e*2+lane/16;
+                [[unroll]] for(uint e=0;e<COOP_LOW_ROWS;e++) {
+                    uint h=COOP_ROW(e,lane);
                     if(k==1) first_dot[e]=s[e]*ks.x;
-                    else dots[wave][h][col]=first_dot[e]+s[e]*ks.y;
+                    else if(COOP_ROW_LOW(e,lane)) dots[wave][h][col]=first_dot[e]+s[e]*ks.y;
                 }
             }
         }
@@ -87,18 +90,20 @@ void main() {
             float down=ldexp(1.0,exponent-12);
             // Apply the per-position scale before the matrix product. A wave
             // broadcasts its 16 scale values from the lanes owning each row.
-            [[unroll]] for(uint i=0;i<16;i++) {
+            [[unroll]] for(uint i=0;i<COOP_K;i++) {
                 float scale=subgroupBroadcast(vs[group],i);
-                a[i]=float16_t(prob[min(col,7)][i]*(scale*up));
+                if(coop_layout!=0 && lane>=16) scale=subgroupBroadcast(vs[group],i+8);
+                a[i]=float16_t(prob[min(col,7)][COOP_K_AT(i,lane)]*(scale*up));
             }
             [[unroll]] for(uint j=0;j<2;j++) {
                 MAT(gl_MatrixUseB) b;
-                [[unroll]] for(uint i=0;i<16;i++)
-                    b[i]=float16_t(bitfieldExtract(int(codes[wave][i][group*8+j*4+col/4]),int(col%4)*8,8));
+                [[unroll]] for(uint i=0;i<COOP_K;i++)
+                    b[i]=float16_t(bitfieldExtract(int(codes[wave][COOP_K_AT(i,lane)][group*8+j*4+col/4]),int(col%4)*8,8));
                 uint tile=group*2+j;
                 ACC prod=ACC(0.0);
                 prod=coopMatMulAdd(a,b,prod);
-                [[unroll]] for(uint e=0;e<4;e++) acc[tile][e]=acc[tile][e]*corr[2*e+lane/16]+prod[e]*down;
+                [[unroll]] for(uint e=0;e<COOP_LOW_ROWS;e++)
+                    if(COOP_ROW_LOW(e,lane)) acc[tile][e]=acc[tile][e]*corr[COOP_ROW(e,lane)]+prod[e]*down;
             }
         }
         // Each wave owns its V codes. The first workgroup barrier of the next
@@ -107,17 +112,18 @@ void main() {
     }
 #ifdef FUSE_GATE
     barrier();
-    [[unroll]] for(uint j=0;j<4;j++) [[unroll]] for(uint e=0;e<4;e++) {
-        uint h=2*e+lane/16,head=kv*8+h,c=wave*64+j*16+col;
+    [[unroll]] for(uint j=0;j<4;j++) [[unroll]] for(uint e=0;e<COOP_LOW_ROWS;e++) {
+        uint h=COOP_ROW(e,lane),head=kv*8+h,c=wave*64+j*16+col;
+        if(!COOP_ROW_LOW(e,lane)) continue;
         float gate=uintBitsToFloat(w[p.gate+((token*p.heads+head)*2+1)*256+c]);
         float v=(acc[j][e]/den[h])*(1.0/(1.0+exp(-gate)));
         w[p.result+(token*p.heads+head)*256+c]=floatBitsToUint(v);
     }
 #else
     uint base=p.scratch+sub*p.stride+(kv*8*p.splits+part)*258;
-    [[unroll]] for(uint j=0;j<4;j++) [[unroll]] for(uint e=0;e<4;e++) {
-        uint h=2*e+lane/16;
-        w[base+h*p.splits*258+wave*64+j*16+col]=floatBitsToUint(acc[j][e]);
+    [[unroll]] for(uint j=0;j<4;j++) [[unroll]] for(uint e=0;e<COOP_LOW_ROWS;e++) {
+        uint h=COOP_ROW(e,lane);
+        if(COOP_ROW_LOW(e,lane)) w[base+h*p.splits*258+wave*64+j*16+col]=floatBitsToUint(acc[j][e]);
     }
     if(tid<8) {
         uint dst=base+tid*p.splits*258;

@@ -1,6 +1,7 @@
 require_relative 'compute'
 require_relative 'weights'
 require_relative 'graph_prefill'
+require_relative 'expert_offload'
 
 module Citron
   # Single-sequence text decode. Each instance records a consecutive group of layers.
@@ -71,6 +72,9 @@ module Citron
     end
 
     attr_accessor :workspace_bytes
+    # Byte ranges of the resident arena kept in system memory (ExpertOffload).
+    attr_accessor :host_ranges
+    def expert_tensors = []
 
     def shader_path(name)
       dir = workspace_bytes && name != 'qwen4_loop' ? 'workspace' : '.'
@@ -121,6 +125,9 @@ module Citron
         arena[@table_offset*4, @tables.bytesize] = @tables
         @zero.each { |offset, n| arena[offset * 4, n * 4] = "\0" * (n * 4) }
         if resident
+          if @host_ranges && !@host_ranges.empty? && !@owner
+            Compute.check(Compute.host_ranges(ctx, @host_ranges.flatten.pack('Q*'), @host_ranges.size))
+          end
           Compute.check(@owner ? Compute.upload_region(ctx,@owner.ctx,@region_start*4) : Compute.upload(ctx))
           ranges = [[@position,@batch]] + extra_inputs.map { |addr,n| [addr,n*@batch] }
           ranges << [@input,input_width*@batch] unless previous
@@ -131,11 +138,7 @@ module Citron
             ranges << @kv_scratch
           end
           arena = Compute::TransferArena.new(ctx,ranges + extra_transfer_ranges + (lifetime ? @zero : []))
-          if previous
-            Compute.link(ctx, previous.first, @input * 4, previous.last * 4, input_width * 4)
-          else
-            Compute.input(ctx, @input * 4, input_width * 4)
-          end
+          record_input_link(ctx, previous, 1)
           Compute.input(ctx, @position * 4, 4)
           extra_inputs.each { |addr, words| Compute.input(ctx, addr * 4, words * 4) }
         end
@@ -201,8 +204,8 @@ module Citron
 
     private
 
-    def record_scalar_grids(ctx)
-      @dispatches.each do |kernel,groups,params,independent|
+    def record_scalar_grids(ctx, dispatches = @dispatches)
+      dispatches.each do |kernel,groups,params,independent|
         if independent
           Compute.record_grid_unjoined(ctx,kernel,params.pack('L16'),groups,1,1)
         else
@@ -211,12 +214,18 @@ module Citron
       end
     end
 
-    def record_prompt_rows(ctx, previous, width, dispatches)
+    # The residual rows a schedule starts from: the previous group's output,
+    # or host input for the first group.
+    def record_input_link(ctx, previous, width)
       if previous
         Compute.link(ctx, previous.first, @input*4, previous.last*4, width*input_width*4)
       else
         Compute.input(ctx, @input*4, width*input_width*4)
       end
+    end
+
+    def record_prompt_rows(ctx, previous, width, dispatches)
+      record_input_link(ctx, previous, width)
       Compute.input(ctx, @position*4, width*4)
       extra_inputs.each { |addr,words| Compute.input(ctx, addr*4, width*words*4) }
       record_input_transform(ctx,width)
@@ -257,6 +266,8 @@ module Citron
     def extra_transfer_ranges = []
     def attention_shader = 'attention_tile'
     def attention_selection(_x) = [0, @position, @capacity]
+    # Address of each row's M-RoPE positions, or zero when rows rotate by @position.
+    def rope_operand = 0
 
     def bits(x) = [x].pack('e').unpack1('L<')
 
@@ -368,7 +379,7 @@ module Citron
       qrot, krot = [[qg, 2*dim, heads, 'q'], [k, dim, kvheads, 'k']].map do |vec, stride, n, name|
         y = alloc(dim * n)
         record(0, n, 5, vec, weight("attn_#{name}_norm.weight").first, y, stride, dim,
-               meta('rope.dimension_count'), @position, @eps, bits(meta('rope.freq_base')))
+               meta('rope.dimension_count'), @position, @eps, bits(meta('rope.freq_base')), rope_operand)
         y
       end
       blocks = kvheads * dim / 32

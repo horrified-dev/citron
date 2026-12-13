@@ -2,7 +2,7 @@
 
 # Citron
 
-Citron is a Ruby inference engine designed for long contexts and agentic work on a single Radeon RX 7900 XTX. It targets Qwen4-35B-A3B in the GSQ-RCO-IQ3_XXS quantization and defaults to a **256K-token context** (262,144 tokens shared by the prompt and response).
+Citron is a Ruby inference engine designed for long contexts and agentic work on a single Radeon RX 7900 XTX. It also runs on a 16 GB Radeon RX 9060 XT by [keeping rarely used experts in system memory](#boards-with-less-memory). It targets Qwen4-35B-A3B in the GSQ-RCO-IQ3_XXS quantization and defaults to a **256K-token context** (262,144 tokens shared by the prompt and response).
 
 At commit `96819db`, Citron achieved the following throughput (tokens/s) with 65,024-token prompts in its default 256K window.
 
@@ -52,11 +52,62 @@ llama-quantize --tensor-type 'selector_.*=bf16' Qwen4-35B-A3B-DFlash2-BF16.gguf 
 
 Add `--draft "$draft_gguf"` to either Citron command below to enable DFlash2.
 
+### Optional MTP Drafter
+
+Qwen4-35B-A3B carries a multi-token prediction (MTP) block: one more layer that reads the trunk's hidden state and predicts the token after the next. Citron can draft with it instead of DFlash2. Pass `--draft` a Qwen4 GGUF that contains the block (`blk.40.nextn.*`), which may be the model file itself or a file holding only the block.
+
+Some GGUF conversions carry an older version of the block that drafts worse (llama.cpp accepted 60% of its draft tokens on a test prompt, against 83% with the current block), so export it from the current checkpoint with llama.cpp:
+
+```sh
+python deps/llama.cpp/convert_hf_to_gguf.py /path/to/Qwen4-35B-A3B --mtp --outtype bf16 --outfile mtp-bf16.gguf
+llama-quantize --tensor-type 'hc_.*=q8_0' --tensor-type 'indexer\..*=q8_0' --tensor-type 'ffn_.*=q4_k' \
+  --tensor-type 'attn_(q|k|v|output)\.=q4_k' --tensor-type 'eh_proj=q4_k' \
+  mtp-bf16.gguf mtp-Qwen4-35B-A3B-Q4_K.gguf Q4_K_M
+```
+
+The block needs about 0.8 GiB of board memory at a 256K-token context. It cannot be combined with the three-pass adapter. Three environment variables tune it:
+
+| Variable | Default | Meaning |
+|---|---:|---|
+| `CITRON_MTP_STEPS` | 7 | Most tokens drafted per round |
+| `CITRON_MTP_SURVIVAL` | 0.45 | Stop drafting when the chance that the whole draft is accepted falls below this |
+| `CITRON_MTP_VOCABULARY` | 65536 | Draft only among the first token IDs (a multiple of 256). Raise it, e.g. to 98304, for Chinese, Japanese or Korean text |
+
+Measured on a Radeon RX 9060 XT serving the UD-IQ3_XXS model with a 262,144-token context, one run each, in tokens per second:
+
+| Request | DFlash2 | MTP |
+|---|---:|---:|
+| Short code, greedy | 164 | 135 |
+| Short prose with reasoning | 98 | 104 |
+| Follow-up turn | 112 | 108 |
+| Short Swedish prose | 59 | 63 |
+| 49K-token document, summary | 106 | 136 |
+| 49K-token document, follow-up | 160 | 213 |
+| 243K-token document, question | 106 | 106 |
+| 243K-token document, follow-up | 91 | 95 |
+| Prefill of the 49K-token document | 1046 | 1274 |
+| Prefill of the 243K-token document | 1448 | 949 |
+
 ### Optional three-pass adapter
 
 Download Jason Titus’s [three-pass adapter](https://huggingface.co/sliderforthewin/Looped-Qwen4-35B-A3B/resolve/1574631bdf25566d969a65292cc41234da4228c8/mlx/default_t3/loop_adapter_mlx.safetensors) and pass its path with `--looped /path/to/loop_adapter_mlx.safetensors`. Add `--draft "$draft_gguf"` to use DFlash2 with the three-pass target.
 
 ## Using Citron
+
+### Setup
+
+`./setup.sh` leads through six pages and writes a run script for this machine, such as `run_qwen4_35b_a3b_ud_iq3_xxs.sh`:
+
+1. **Model.** The Qwen4 GGUFs in `models/`, in the folders its links point to, and in the folders that `CITRON_MODELS` lists (separated by colons). A model without a second shard borrows the Q8_0 n-gram table of a neighbour.
+2. **Context size**, from 131K tokens to the model's limit.
+3. **Images**: off, or a vision projector with its encoder on the CPU or on the GPU.
+4. **Drafter calibration.** Each usable drafter file in `exp/` or beside the model, and no drafter, serves the same three requests with the settings so far, and the fastest is proposed. Allow about half a minute for each.
+5. **Expert map**, on a board that cannot hold every expert. The model answers ten everyday requests, Citron counts which experts it routes to on those answers and on text from this machine (and from a folder of yours, if you name one), and the least used ones become the ones in system memory. The map is kept only if it beats the shipped one on samples it has not seen. This takes about four minutes.
+6. **Run script.** It records the choices and what was measured, and starts the server; `LISTEN` sets its address.
+
+Pages four and five need the board to themselves, so setup offers to stop a running Citron server first. Without the board it writes the script from your choices alone.
+
+### Starting it by hand
 
 Start the OpenAI-compatible endpoint at `http://127.0.0.1:8080/v1`.
 
@@ -70,12 +121,32 @@ To listen on another port, use `--listen 9000`. A port alone binds to loopback. 
 
 Reasoning defaults to `high`. Use `--reasoning off|low|high|xhigh` to change it. Both decoders use the [sampling defaults recommended by Unsloth](https://unsloth.ai/docs/jp/moderu/qwen4), including temperature 1.0 with reasoning on and 0.7 with reasoning off. See `bin/citron --help` for all options.
 
+### Images
+
+With `--listen`, add `--mmproj mmproj-F16.gguf` (the Qwen4 vision projector from a GGUF repository of the model) to accept images. The chat UI then offers image upload, and the API takes OpenAI-style `image_url` content parts holding base64 `data:` URLs. Without the option Citron stays text-only.
+
+llama.cpp's image library encodes each image, by default on the CPU: that takes no board memory but one second for a small image and about 13 for the largest. Add `--mmproj-gpu` to encode on the GPU through llama.cpp's Vulkan backend instead, which is about ten times faster (0.1 to 1 second on a Radeon RX 9060 XT) and holds about 1.1 GiB of board memory; on a board that offloads experts, that many more of them move to system memory. An image costs one token per 32×32 pixels, up to about 2,100 tokens. The model reads the patches as it reads tokens, each at its row and column, and a cached prompt keeps its images across turns. The option cannot be combined with the three-pass adapter.
+
 ### Fixing Language Mixtures
 
 Use `--langfix` to reduce unintended language switching in the answer. Citron skips the correction inside `<think>…</think>`. [Qwen4 LangFix](https://github.com/yi-sudo/qwen4-langfix)
 
 ### Raising the Reasoning Temperature
 [@raspy135 reported](https://x.com/raspy135/status/2129447779777015836) that a higher temperature during reasoning improved Qwen4’s scores on GPQA Diamond and AIME 2024. Try `--reasoning-temperature 0.9 --temperature 0.6`.
+
+### Boards with Less Memory
+
+Citron also runs on the 16 GB Radeon RX 9060 XT. The model and a 256K-token context do not fit there, so Citron keeps the least-used experts in system memory and leaves the rest on the board. It measures the board's free memory at startup, moves only as many experts as needed, and reports the amount:
+
+```
+expert offload: 2996 experts (3.881 GiB) in system memory, 3.4% of profiled routing
+```
+
+The GPU reads those experts over PCIe from pinned system memory, so keep that much RAM free. The n-gram table stays memory-mapped from disk as before. The order comes from `lib/citron/qwen4-expert-usage.bin`, which counts how often each expert was routed to over a corpus of mostly technical prose and code.
+
+Which experts move matters, because a read from system memory is far slower than one from the board, and the percentage in that line is measured on the map's own corpus. On a 9060 XT with 4,199 experts moved (a 262,144-token context, the MTP drafter and the image encoder on the board), the shipped map sent 27% of the expert reads of everyday answers to system memory. A map that `./setup.sh` made from the model's own answers and local text sent 16% of them there, on samples it had not seen, and three unrelated requests ran at 92 tokens per second instead of 77. To count over text by hand, run `diagnostics/expert-usage "$model" usage.bin 4096 FILE...` (it reads up to 4,096 tokens of each file and needs the board to itself) and point `CITRON_EXPERT_USAGE` at the result.
+
+Set `CITRON_HOST_EXPERTS` to a size in GiB to move a fixed amount, or to `off` to keep every expert on the board. A smaller `--context-size` also reduces the amount.
 
 ### Command-line Mode
 

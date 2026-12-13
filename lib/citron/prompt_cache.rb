@@ -9,7 +9,8 @@ module Citron
     Parked = Struct.new(:key, :tokens, :kv, :target, :draft, :checkpoints, :bytes)
     attr_reader :cached_tokens
 
-    def initialize(model, vocab, capacity, draft: nil, looped: nil, langfix: false, gpu_index: nil, sessions: 4, ram_mib: 8192)
+    def initialize(model, vocab, capacity, draft: nil, looped: nil, langfix: false, gpu_index: nil, sessions: 4, ram_mib: 8192, vision: nil)
+      @vision = vision
       @looped = Weights.loop_adapter(looped) if looped
       @langfix = langfix
       @session_limit, @budget = sessions, ram_mib*1024**2
@@ -69,7 +70,7 @@ module Citron
       end
 
       rng = Random.new(seed)
-      @target.langfix_phase = LangFixPhase.new(@vocab,ids) if @langfix
+      @target.langfix_phase = LangFixPhase.new(@vocab,@vision ? @vision.plain(ids) : ids) if @langfix
       row = @target.step(ids.last)
       token = sampling.sample(row,rng)
       timings&.finish_prompt
@@ -96,18 +97,25 @@ module Citron
 
     def bind(sampling,prompt_tokens)
       # Record the long-prompt schedules once; the same graphs accept short tails.
-      batch = Qwen4.prefill_batch(@capacity, model: @model, capacity: @capacity, verifier: !!@draft, looped: @looped)
+      # Measure the board once, before these graphs occupy it.
+      @device_bytes ||= Compute.device_memory(@gpu_index).first
+      batch = Qwen4.prefill_batch(@capacity, model: @model, capacity: @capacity, verifier: !!@draft, looped: @looped,
+                                  device_bytes: @device_bytes)
       candidates = sampling.greedy_throughout? ? 1 : sampling.top_k
       key = [batch,candidates,sampling.presence_penalty,sampling.repetition_penalty]
       return if key == @configuration
       park(@session_limit) if @target
       release_graph
       @lifetime = Compute::Lifetime.new
-      draft = DraftGraph.new(@draft,8,target:@model) if @draft
+      # A qwen4exp file as the draft names the MTP block to draft with.
+      mtp = MTP.model(@model,@draft) if @draft && MTP.file?(@draft)
+      draft = DraftGraph.new(@draft,8,target:@model) if @draft && !mtp
       Qwen4Verifier.open(@model,@capacity,gpu_index:@gpu_index,langfix:@langfix,candidates:candidates,sampling:sampling,
-                         taps:draft ? draft.taps : [],batch:batch,ordinary:!draft,looped:@looped,device_features:true,
-                         lifetime:@lifetime,prompt_tokens:prompt_tokens) do |target|
+                         taps:draft ? draft.taps : [],batch:batch,ordinary:!@draft,looped:@looped,device_features:true,
+                         lifetime:@lifetime,prompt_tokens:prompt_tokens,companion_bytes:draft ? draft.arena_bytes : 0,
+                         mtp:mtp,vision:@vision) do |target|
         @target = target
+        @drafter = MTP::Drafter.new(target) if mtp
         draft&.run(buffers:target.draft_buffers,lifetime:@lifetime) { |handle| @drafter = handle }
       end
       @configuration = key

@@ -14,12 +14,19 @@ module Citron
     WMMA_EXPERT_FORMATS = %w[Q8_0 Q4_K Q5_K Q6_K IQ4_XS].map { |type| TILES.fetch(type).first }.freeze
     WIDE_WMMA_EXPERT_FORMATS = (WMMA_EXPERT_FORMATS + %w[IQ2_XXS IQ2_XS IQ2_S IQ3_XXS IQ3_S].map { |type| TILES.fetch(type).first }).freeze
     BACKBONE_MATRIX_FORMATS = %w[Q4_K Q5_K Q6_K IQ4_XS].map { |type| TILES.fetch(type).first }.freeze
-    attr_reader :ple_input
+    attr_reader :ple_input, :rope
 
-    def self.prefill_batch(tokens, verifier: false, model: nil, capacity: nil, looped: nil)
+    # A board that keeps experts in system memory reads each of them over the
+    # bus once per batch, so wider batches cost less per token. Width 2,048
+    # needs 0.2 GiB more device memory than 1,024, the most compact width.
+    COMPACT_BATCH = 2048
+    COMPACT_DEVICE = 20 << 30
+
+    def self.prefill_batch(tokens, verifier: false, model: nil, capacity: nil, looped: nil, device_bytes: nil)
       return 32 if tokens < 4096
       # Leave room for the two extra passes' KV and recurrent state at 256K.
       return 128 if looped
+      return COMPACT_BATCH if device_bytes && device_bytes < COMPACT_DEVICE
       if tokens >= 32_768 && model &&
          model.metadata['general.file_type'] == 23 && model.metadata['general.name'] == 'Qwen4 35B A3B GSQ-RCO' &&
          model.tensors['blk.0.ffn_gate_exps.weight']&.type == 'IQ2_XXS' &&
@@ -35,7 +42,8 @@ module Citron
       verifier ? 512 : 768
     end
 
-    def initialize(*args, candidates: 0, langfix: false, sampling: nil, batch: 1, checkpoints: true, prompt_cache_layer: nil, split_ffn: ENV.key?('CITRON_SPLIT_FFN'), **kwargs)
+    def initialize(*args, candidates: 0, langfix: false, sampling: nil, batch: 1, checkpoints: true, prompt_cache_layer: nil, split_ffn: ENV.key?('CITRON_SPLIT_FFN'), spatial: false, **kwargs)
+      @spatial = spatial
       raise ArgumentError, 'supported batches are 1 through 32 or 64, 128, 256, 512, 768, 1024, 2048, 4096 or 8192' unless batch.between?(1,32) || [64,128,256,512,768,1024,2048,4096,8192].include?(batch)
       @prompt_cache_layer = prompt_cache_layer
       @unused_prompt_queries = []
@@ -153,10 +161,12 @@ module Citron
       inputs = @ple_input ? [[@ple_input,@emb]] : []
       inputs << [@penalty_input,Sampling::HISTORY] if @penalty_input
       inputs << [@reasoning_input,1] if @reasoning_input
+      inputs << [@rope,ROPE_WORDS] if @rope
       inputs
     end
     def relocate_extra_inputs(resolve)
       @ple_input = resolve.call(@ple_input) if @ple_input
+      @rope = resolve.call(@rope) if @rope
       @penalty_input = resolve.call(@penalty_input) if @penalty_input
       @reasoning_input = resolve.call(@reasoning_input) if @reasoning_input
     end
@@ -220,10 +230,16 @@ module Citron
     QWEN4_FIELDS = {
       8=>[1,2,3], 21=>[1,3], 22=>[1,2,3], 23=>[1,2,3,4], 24=>[1,2,3],
       25=>[2,3], 26=>[1,2,3,4,7], 27=>[1,2,3,4], 28=>[1,2,3,6],
-      29=>[1,4], 30=>[1,3,4], 31=>[1,2,3,4], 32=>[1,2], 33=>[1,2,3,7], 34=>[1,7,8], 36=>[1,2], 41=>[1,3], 42=>[1,2],
-      43=>[1,3,4], 44=>[1,3,4], 45=>[1,4,13]
+      29=>[1,4,10], 30=>[1,3,4], 31=>[1,2,3,4], 32=>[1,2], 33=>[1,2,3,7], 34=>[1,7,8], 36=>[1,2], 41=>[1,3], 42=>[1,2],
+      43=>[1,3,4], 44=>[1,3,4], 45=>[1,4,10,13]
     }.freeze
     def token_fields(op) = QWEN4_FIELDS.fetch(op) { super }
+    # With images in the context, a row's cache slot and its rotary position
+    # differ. Each row then carries its temporal, vertical and horizontal
+    # position, followed by those of the row three slots earlier, the first
+    # member of a pool of index keys that the row may complete.
+    ROPE_WORDS = 6
+    def rope_operand = @spatial ? (@rope ||= alloc(ROPE_WORDS)) : 0
     def serial_op?(op) = op == 28 || op == 29 || op == 34 || super
 
     def view(base, offset)
@@ -335,7 +351,7 @@ module Citron
         return
       end
       if kernel.zero? && args.first == 29 && args[13].zero? && first.zero? && count >= 32 && count % 4 == 0
-        params = args[1,8]+[count]
+        params = args[1,8]+[count,args[10]]
         @prompt_dispatches << [prompt_kernel('qwen4_pool_prompt'),params.pack('L*').ljust(64,"\0"),count/4,1]
         return
       end
@@ -731,12 +747,12 @@ module Citron
       k = matrix('indexer.k_proj', x)
       query = alloc(width*heads)
       record(0, heads, 5, q, weight('indexer.q_norm.weight').first, query, width, width,
-             meta('rope.dimension_count'), @position, @eps, bits(meta('rope.freq_base')))
+             meta('rope.dimension_count'), @position, @eps, bits(meta('rope.freq_base')), rope_operand)
       pooled = reserve(blocks*width/2)
       @kv_layout << [pooled,width/2,pool]
       ring = state(pool*width)
       record(0, 1, 29, k, ring, pooled, @position, weight('indexer.k_norm.weight').first,
-             @eps, meta('rope.dimension_count'), bits(meta('rope.freq_base')))
+             @eps, meta('rope.dimension_count'), bits(meta('rope.freq_base')), 0, rope_operand)
       key_op = @dispatches.last
       # Verification rows build their rings in parallel (op 45).
       row_unit(key_op, key_op) do |stride, rows|
@@ -1030,6 +1046,20 @@ module Citron
       Weights.row_size(tensor) * tensor.dims[1] / 4
     end
 
+    public
+
+    # [layer, byte offset, bytes per expert, experts] of each routed tensor
+    # this arena owns. Expert e occupies one stride from offset + e*stride.
+    def expert_tensors
+      return [] if @owner
+      @weights.filter_map do |name,(offset,t,_)|
+        next unless name.end_with?('_exps.weight')
+        [Integer(name[/\Ablk\.(\d+)\./,1]), offset*4, expert_stride(t)*4, t.dims.last]
+      end
+    end
+
+    private
+
     def expert_projection(name, x, ids, used, up: nil, per_slot: false)
       offset, t = weight("#{name}.weight")
       cols, rows, count = t.dims
@@ -1113,15 +1143,27 @@ module Citron
       [@main.gather_packed(packed,@copies),@shard.gather_packed(rows)]
     end
 
-    def write_inputs(active,ids)
+    # `patches` lists [row, embedding] for rows that hold an image patch in
+    # place of their token's embedding.
+    def write_inputs(active,ids,patches=[])
       packed,rows = ple_rows(ids)
       graph,_,arena = active.first
       # A decode window can touch sixteen unrelated PLE rows per token.
       prefetch = ids.size <= 8
       @main.gather_packed(packed,@copies,prefetch:prefetch) { |bytes| arena.pointer(graph.input*4,bytes) }
+      patches.each do |row,embedding|
+        arena[graph.input*4+row*@copies*embedding.bytesize,@copies*embedding.bytesize] = embedding*@copies
+      end
       active.each do |g,_,dst|
         @shard.gather_packed(rows,prefetch:prefetch) { |bytes| dst.pointer(g.ple_input*4,bytes) } if g.ple_input
       end
+    end
+
+    # Plain embedding rows, as the MTP block reads them.
+    def write_rows(ids,arena,address,patches=[])
+      raise RangeError, 'invalid token ID' unless ids.all? { |id| id.between?(0,@embedding.dims.last-1) }
+      @main.gather_packed(ids.pack('L*'),1,prefetch:ids.size <= 8) { |bytes| arena.pointer(address*4,bytes) }
+      patches.each { |row,embedding| arena[address*4+row*embedding.bytesize,embedding.bytesize] = embedding }
     end
 
     def ple_rows(ids)

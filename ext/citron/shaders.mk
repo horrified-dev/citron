@@ -158,6 +158,9 @@ $(QWEN4_PREFILL_SHADERS): build/%.spv: shaders/%.comp | build
 	glslc --target-env=vulkan1.3 -O $< -o $@
 
 build/qwen4_dense_wmma.spv build/qwen4_routed_wmma.spv build/qwen4_hc_wmma.spv: shaders/qwen4_matrix_half.glsl
+COOP_SHADERS = qwen4_dense_wmma qwen4_small_wmma qwen4_hc_wmma qwen4_backbone_wmma qwen4_routed_wmma \
+    qwen4_iq4_matrix_prompt qwen4_q8_matrix_prompt qwen4_scores_matrix qwen4_sparse_matrix qwen4_sparse_gated
+$(addprefix build/,$(addsuffix .spv,$(COOP_SHADERS))): shaders/coop_layout.glsl
 build/qwen4_mixer_down.spv build/qwen4_dense_wmma.spv build/qwen4_scores_matrix.spv build/qwen4_scores_prompt.spv build/qwen4_combine_norm.spv: shaders/private_words.glsl
 build/qwen4_scores_short.spv: shaders/qwen4_scores_prompt.comp shaders/private_words.glsl | build
 	glslc --target-env=vulkan1.3 -DQUERY_ROWS=8 -O $< -o $@

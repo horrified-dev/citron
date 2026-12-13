@@ -1,4 +1,5 @@
 require_relative 'qwen4_prompt_graph'
+require_relative 'vision'
 
 module Citron
   # All widths share a single set of weights, KV caches and recurrent state.
@@ -81,6 +82,10 @@ module Citron
     end
 
     def prefix_state(state) = @prefix_states.fetch(state)
+
+    # [source, destination, words] copied along with the state at SAVE,
+    # RESTORE, or a commit of `rows` accepted rows.
+    def extra_state_copies(_mode,_rows) = []
 
     def token_fields(op)
       @saving_prefix && STATE_OPERANDS.key?(op) ? super+[13] : super
@@ -191,8 +196,10 @@ module Citron
           end
         end
         Compute.check(Compute.begin_extra(ctx, mode-2))
+        @verification_width = width
         record_prompt_rows(ctx,previous,width,dispatches)
         record_aux_outputs(ctx,width)
+        @verification_width = nil
         Compute.output(ctx,@output*4,width*@output_size*4) if readback
         Compute.check(Compute.finish(ctx))
       end
@@ -212,6 +219,7 @@ module Citron
             [snapshots+(rows-1)*words,live,words]
           end
         end
+        regions.concat(extra_state_copies(mode,rows))
         Compute.local_copies(ctx,regions.flatten.map { |v| v*4 }.pack('Q*'),regions.size) unless regions.empty?
         if rows
           # Apply the accepted rows to each DeltaNet state. The layers are
@@ -231,11 +239,15 @@ module Citron
   class Qwen4Verifier
     attr_reader :position, :device
 
-    def self.open(model, capacity, gpu_index: nil, langfix: false, candidates: 20, sampling: nil, taps: [], batch: 32, device_features: false, prompt_tokens: nil, split_ffn: ENV.key?('CITRON_SPLIT_FFN'), ordinary: false, looped: nil, lifetime: nil, &work)
+    def self.open(model, capacity, gpu_index: nil, langfix: false, candidates: 20, sampling: nil, taps: [], batch: 32, device_features: false, prompt_tokens: nil, split_ffn: ENV.key?('CITRON_SPLIT_FFN'), ordinary: false, looped: nil, lifetime: nil, companion_bytes: 0, mtp: nil, vision: nil, &work)
       raise ArgumentError, 'invalid context' unless capacity.between?(1,model.metadata.fetch('qwen4exp.context_length'))
       raise ArgumentError, 'invalid candidate count' unless candidates.between?(1,64)
       layers = model.metadata.fetch('qwen4exp.block_count')-model.metadata.fetch('qwen4exp.nextn_predict_layers')
-      options = {split_ffn: split_ffn, prompt_tokens: prompt_tokens, prompt_cache_layer: layers-1}
+      raise ArgumentError, 'MTP drafting needs the verifier and a single pass over the trunk' if mtp && (ordinary || looped)
+      # The MTP block reads the last layer's residual of every prompt row.
+      options = {split_ffn: split_ffn, prompt_tokens: prompt_tokens, prompt_cache_layer: mtp ? nil : layers-1}
+      # Images give rows rotary positions that differ from their cache slots.
+      options[:spatial] = true if vision
       if ordinary
         groups = Qwen4CompletionGraph.groups(model,0...layers,capacity,batch,looped:looped,**options)
         groups << Qwen4.new(model,[],capacity,logits:true,langfix:langfix,candidates:candidates,sampling:sampling)
@@ -243,11 +255,29 @@ module Citron
         groups = Qwen4VerifierGraph.groups(model,0...layers,capacity,batch,taps:taps,looped:looped,device_features:device_features,**options)
         groups << Qwen4VerifierGraph.new(model,[],capacity,batch:8,logits:true,langfix:langfix,candidates:candidates,sampling:sampling)
       end
+      if mtp
+        block = Qwen4MtpGraph.new(mtp,layers,capacity,batch:batch,prompt_tokens:prompt_tokens,split_ffn:split_ffn,spatial: !!vision)
+        scratch = (groups+[block]).filter_map(&:workspace_bytes).max
+        (groups+[block]).each { |g| g.workspace_bytes = scratch if g.workspace_bytes }
+        logits = Qwen4MtpHead.new(model,[],capacity,logits:true,candidates:MTP::CANDIDATES,owner:groups.last,start:groups.last.arena_bytes/4)
+        groups.last.storage_bytes = logits.arena_bytes
+        companion_bytes += block.resident_arena_bytes
+      end
+      # The drafter loads after the target and shares its device.
+      ExpertOffload.report(ExpertOffload.plan(groups, gpu_index: gpu_index, extra: companion_bytes))
       embedding = Qwen4Embedding.new(model)
       lifetime&.defer { embedding.close }
       bind = lambda do |active,device|
-        if active.size == groups.size
-          work.call(new(active,embedding,capacity,candidates,device,batch,sampling,track: !!lifetime))
+        if active.size == groups.size && block
+          trunk,ctx, = active[-2]
+          block.run(resident:true,previous:[ctx,trunk.output],gpu_index:gpu_index,readback:false,lifetime:lifetime) do |block_ctx,block_arena,_|
+            logits.run(resident:true,previous:[block_ctx,block.output],gpu_index:gpu_index,lifetime:lifetime) do |logits_ctx,logits_arena,_|
+              drafter = [[block,block_ctx,block_arena],[logits,logits_ctx,logits_arena]]
+              work.call(new(active,embedding,capacity,candidates,device,batch,sampling,track: !!lifetime,mtp:drafter,vision:vision))
+            end
+          end
+        elsif active.size == groups.size
+          work.call(new(active,embedding,capacity,candidates,device,batch,sampling,track: !!lifetime,vision:vision))
         else
           g = groups.fetch(active.size)
           prev = [active.last[1],active.last[0].output] unless active.empty?
@@ -261,10 +291,17 @@ module Citron
       embedding&.close unless lifetime
     end
 
-    def initialize(active, embedding, capacity, candidates, device, batch, sampling=nil, track: false)
+    def initialize(active, embedding, capacity, candidates, device, batch, sampling=nil, track: false, mtp: nil, vision: nil)
       @active, @embedding, @capacity, @candidates, @device = active, embedding, capacity, candidates, device
       @batch = batch
       @chain = active.map { |_,ctx,_| ctx }
+      @mtp, @mtp_logits = mtp
+      @vision = vision
+      @rope = Vision::Positions.new if vision
+      @mtp_chain = mtp.map { |_,ctx,_| ctx } if mtp
+      # Groups with recurrent state, and with K/V.
+      @stateful = active[0...-1] + [@mtp].compact
+      @cached = active + [@mtp].compact
       @tokens = [] if track
       @initial_history = embedding.checkpoint if track
       @position = 0
@@ -274,12 +311,27 @@ module Citron
     attr_reader :tokens
     attr_writer :langfix_phase
 
-    def state_bytes = @active.sum { |g,_,_| g.zero.sum { |_,words| words*4 } }
-    def kv_bytes(tokens) = @active.sum { |g,_,_| g.kv_bytes(tokens) }
+    def state_bytes = @cached.sum { |g,_,_| g.zero.sum { |_,words| words*4 } }
+    def kv_bytes(tokens) = @cached.sum { |g,_,_| g.kv_bytes(tokens) }
 
     def transfer_kv(tokens, data = nil)
       reader = data&.each
-      @active.flat_map { |g,ctx,_| g.transfer_kv(ctx,tokens,reader) }
+      @cached.flat_map { |g,ctx,_| g.transfer_kv(ctx,tokens,reader) }
+    end
+
+    # One MTP draft step: the candidates that follow token `id` at `position`.
+    # The first step after committed rows continues from the target's residual,
+    # later ones from the previous step's.
+    def draft(id, position)
+      raise 'no MTP block' unless @mtp
+      raise RangeError, 'draft exceeds context' unless position.between?(0,@capacity-1)
+      graph,_,arena = @mtp
+      arena[graph.position*4,4] = [position].pack('L<')
+      arena[graph.rope*4,Qwen4::ROPE_WORDS*4] = @rope.rows(position,[id],@vision) if @rope
+      @embedding.write_rows([id],arena,graph.token_input)
+      Compute.check(Compute.run_chain(@mtp_chain,2,Qwen4MtpGraph::DRAFT))
+      logits,_,output = @mtp_logits
+      output[logits.output*4,MTP::CANDIDATES*8]
     end
 
     def snapshot
@@ -288,7 +340,8 @@ module Citron
         @deferred_restore = nil
       end
       Compute.check(Compute.run_chain(@chain,@active.size-1,Compute::SAVE_STATE))
-      states = @active[0...-1].flat_map { |g,_,arena| Compute.read_state(arena,g.zero) }
+      Compute.check(Compute.run_chain(@mtp_chain,1,Compute::SAVE_STATE)) if @mtp
+      states = @stateful.flat_map { |g,_,arena| Compute.read_state(arena,g.zero) }
       [states,@embedding.checkpoint]
     end
 
@@ -296,14 +349,16 @@ module Citron
       raise ArgumentError, "missing checkpoint at #{position}" if position.positive? && !snapshot
       states, history = snapshot
       reader = states&.each
-      @active[0...-1].each do |g,_,arena|
+      @stateful.each do |g,_,arena|
         Compute.write_state(arena,g.zero,reader && Array.new(g.zero.size) { reader.next })
       end
       Compute.check(Compute.run_chain(@chain,@active.size-1,Compute::LOAD_STATE))
+      Compute.check(Compute.run_chain(@mtp_chain,1,Compute::LOAD_STATE)) if @mtp
       @tokens.slice!(position..)
       @position = position
+      @rope&.rebuild(@tokens,@vision)
       @embedding.restore(history || @initial_history)
-      @penalty_history = @tokens.last(Sampling::HISTORY) if @penalty_history
+      @penalty_history = plain(@tokens.last(Sampling::HISTORY)) if @penalty_history
       @pending = @deferred_restore = nil
     end
 
@@ -377,6 +432,8 @@ module Citron
         else
           run(restore,false)
         end
+        # The next draft continues from the accepted row.
+        Compute.check(Compute.run_chain(@mtp_chain,1,restore)) if @mtp
         @position = pos+count
         @embedding.restore(history)
         # KV and pooled-key rows are indexed by absolute position. The causal
@@ -403,6 +460,16 @@ module Citron
 
     private
 
+    def plain(ids) = @vision ? @vision.plain(ids) : ids
+
+    # [row, embedding] for every image patch among `ids`.
+    def image_patches(ids)
+      return [] unless @vision
+      ids.each_with_index.filter_map do |id,row|
+        [row,@vision.embedding(*@vision.resolve(id))] if Vision.image?(id)
+      end
+    end
+
     def run(mode,head,checkpoint:false)
       Compute.check(Compute.run_target(@chain,@active.size,head ? 1 : 0,mode,@deferred_restore || -1,checkpoint ? 1 : 0))
       @deferred_restore = nil
@@ -410,11 +477,25 @@ module Citron
 
     def forward(ids,mode,head,checkpoint:false)
       raise RangeError, 'input exceeds context' if @position+ids.size > @capacity
-      @embedding.write_inputs(@active,ids)
+      # Image patches arrive as IDs above the vocabulary, which the cached
+      # token history keeps. The model sees the image token and the patch's
+      # embedding in their place.
+      slots = ids
+      patches = image_patches(ids)
+      ids = plain(ids) unless patches.empty?
+      @embedding.write_inputs(@active,ids,patches)
       positions = (@position...@position+ids.size).to_a.pack('L<*')
+      rope = @rope&.rows(@position,slots,@vision)
       @active.each do |g,_,arena|
         next if !head && g==@active.last.first
         arena[g.position*4,positions.bytesize] = positions
+        arena[g.rope*4,rope.bytesize] = rope if g.rope
+      end
+      if @mtp
+        graph,_,arena = @mtp
+        arena[graph.position*4,positions.bytesize] = positions
+        arena[graph.rope*4,rope.bytesize] = rope if graph.rope
+        @embedding.write_rows(ids,arena,graph.token_input,patches)
       end
       if @penalty_history
         if head
@@ -432,8 +513,13 @@ module Citron
         graph.write_langfix_phase(arena,phase,ids)
       end
       run(mode,head,checkpoint:checkpoint)
+      if @mtp
+        # The block follows the same rows once the trunk's residuals exist.
+        Compute.check(Compute.run_chain(@mtp_chain,1,Qwen4VerifierGraph::SAVE)) if checkpoint
+        Compute.check(Compute.run_chain(@mtp_chain,1,mode))
+      end
       @pending_prompt_features = mode == 1 && @batch > Qwen4VerifierGraph::TAIL_WIDTH
-      @tokens&.concat(ids) unless @pending
+      @tokens&.concat(slots) unless @pending
       @position += ids.size
       return unless head
       graph,_,arena = @active.last

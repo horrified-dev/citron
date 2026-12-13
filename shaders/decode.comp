@@ -142,9 +142,13 @@ void delta_prepare() {
         put(p.c+row,sigmoid(readf(p.c+row)));
     }
 }
-// Apply text RoPE to the rotary prefix after per-head RMS normalization.
+// Apply RoPE to the rotary prefix after per-head RMS normalization. Text
+// rotates every pair by the row's position. With p.j set, the pairs take
+// turns among the row's temporal, vertical and horizontal positions there
+// (Qwen's interleaved M-RoPE; the three are equal for text).
 void rope_norm() {
     uint dim=p.e, base=p.a+row*p.d, pos=w[p.g], rot=p.f;
+    uvec3 at=p.j!=0 ? uvec3(w[p.j],w[p.j+1],w[p.j+2]) : uvec3(pos);
     float ss=0;
     for(uint t=lane;t<dim;t+=64) { float x=readf(base+t); ss+=x*x; }
     float inv=inversesqrt(sum64(ss)/float(dim)+uintBitsToFloat(p.h));
@@ -152,7 +156,7 @@ void rope_norm() {
         float x=readf(base+t)*readf(p.b+t)*inv;
         if(t<rot) {
             uint pair=t%(rot/2), other= t<rot/2 ? t+rot/2 : t-rot/2;
-            float theta=float(pos)*pow(uintBitsToFloat(p.i),-2.0*float(pair)/float(rot));
+            float theta=float(at[pair%3])*pow(uintBitsToFloat(p.i),-2.0*float(pair)/float(rot));
             float y=readf(base+other)*readf(p.b+other)*inv;
             x=x*cos(theta)+(t<rot/2 ? -y : y)*sin(theta);
         }

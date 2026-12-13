@@ -5,9 +5,15 @@ require_relative 'sampling'
 module Citron
   # Text turns and function calls in the Qwen4 GGUF chat template.
   class Chat
-    attr_reader :tools
+    # An image content part, as the GGUF chat template renders it.
+    IMAGE = '<|vision_start|><|image_pad|><|vision_end|>'
 
-    def initialize(messages, tools, choice)
+    # `images` holds the bytes of the prompt's images in order, after `prompt`.
+    attr_reader :tools, :images
+
+    def initialize(messages, tools, choice, images: false)
+      @accept_images = images
+      @images = []
       raise ArgumentError, 'messages must be a nonempty array' unless messages.is_a?(Array) && !messages.empty?
       raise ArgumentError, 'tool_choice must be auto or none' unless %w[auto none].include?(choice)
       raise ArgumentError, 'tools must be an array' unless tools.is_a?(Array)
@@ -23,6 +29,7 @@ module Citron
     end
 
     def prompt(sampling)
+      @images = []
       header = "<|im_start|>system\nReasoning effort is set to #{Sampling::DEFAULT_EFFORT}."
       unless @tools.empty?
         header << "\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\n"
@@ -36,13 +43,26 @@ module Citron
         role = msg['role'] == 'developer' ? 'system' : msg['role']
         content = msg['content']
         if content.is_a?(Array)
-          content = content.map do |part|
-            raise ArgumentError, 'expected a text content part' unless part.is_a?(Hash) && part['type'] == 'text'
-            checked(part['text'])
-          end.join
+          # Text parts between two images form one run of text.
+          runs = [+'']
+          content.each do |part|
+            raise ArgumentError, 'expected a text or image content part' unless part.is_a?(Hash)
+            case part['type']
+            when 'text'
+              raise ArgumentError, 'expected text message content' unless part['text'].is_a?(String)
+              runs.last << part['text']
+            when 'image_url'
+              image(part['image_url'])
+              runs << +''
+            else
+              raise ArgumentError, 'expected a text or image content part'
+            end
+          end
+          content = runs.map { |text| checked(text) }.join(IMAGE)
+        else
+          content = '' if content.nil? && role == 'assistant' && msg['tool_calls'].is_a?(Array)
+          content = checked(content)
         end
-        content = '' if content.nil? && role == 'assistant' && msg['tool_calls'].is_a?(Array)
-        content = checked(content)
         if role == 'assistant'
           content = "<think>#{checked(msg.fetch('reasoning_content','')).strip}</think>#{content.strip}"
           calls = msg.fetch('tool_calls', [])
@@ -86,7 +106,20 @@ module Citron
     def checked(text)
       raise ArgumentError, 'expected text message content' unless text.is_a?(String)
       raise ArgumentError, 'message contains a reserved turn delimiter' if text.match?(/<\|(?:im_start|im_end|endoftext)\|>/)
+      # With a vision projector, these tokens stand for the request's images.
+      raise ArgumentError, 'message contains a reserved image token' if @accept_images && text.match?(/<\|(?:vision_start|vision_end|image_pad|video_pad)\|>/)
       text
+    end
+
+    def image(source)
+      raise ArgumentError, 'image input needs a vision projector (--mmproj)' unless @accept_images
+      url = source['url'] if source.is_a?(Hash)
+      match = %r{\Adata:image/[a-z0-9.+-]+;base64,}i.match(url) if url.is_a?(String)
+      raise ArgumentError, 'expected an image as a base64 data URL' unless match
+      @images << match.post_match.unpack1('m0')
+    rescue ArgumentError => e
+      raise e unless e.message == 'invalid base64'
+      raise ArgumentError, 'expected an image as a base64 data URL'
     end
 
     def render_call(call)

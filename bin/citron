@@ -35,13 +35,13 @@ parser = OptionParser.new do |opts|
   end
   opts.on('--model PATH', 'Target GGUF (first shard, required)') { |path| model = path }
   opts.on('--context-size N', Integer, 'Context capacity in tokens (default 262144)') { |n| context_size = n }
-  opts.on('--gpu INDEX', Integer, 'Vulkan GPU index (default: first RX 7900 XTX)') do |index|
+  opts.on('--gpu INDEX', Integer, 'Vulkan GPU index (default: first RX 7900 XTX or RX 9060 XT)') do |index|
     raise OptionParser::InvalidArgument, 'GPU index must be nonnegative' if index.negative?
     gpu_index = index
   end
   opts.on('--looped FILE', 'Use the three-pass Qwen4 adapter (.safetensors, default off)') { |file| looped = file }
   opts.on('--langfix', 'Apply LangFix v4 to answer tokens (default off)') { langfix = true }
-  opts.on('--draft FILE', 'Use a Q8 DFlash2 drafter (default off)') { |file| draft = file }
+  opts.on('--draft FILE', 'Draft with a Q8 DFlash2 drafter, or with the MTP block of a Qwen4 GGUF (default off)') { |file| draft = file }
   opts.separator ''
   opts.separator 'Generation settings (request defaults with --listen)'
   opts.on('--max-output-tokens N', Integer, 'Output token cap (default remaining context)') { |n| limit = n }
@@ -56,6 +56,8 @@ parser = OptionParser.new do |opts|
   opts.on('--repetition-penalty N', '--repetition-penaly N', Float, 'Repetition penalty for recent tokens (default 1)') { |v| request_defaults[:repetition_penalty] = v }
   opts.separator ''
   opts.separator 'Server options (--listen)'
+  opts.on('--mmproj FILE', 'Accept images, with the Qwen4 vision projector GGUF (default off)') { |file| server_options[:mmproj] = file }
+  opts.on('--mmproj-gpu', 'Encode images on the GPU instead of the CPU (takes about 1.1 GiB of its memory)') { server_options[:mmproj_gpu] = true }
   opts.on('--cache-sessions N', Integer, 'Cached sessions including the active one (default 4)') do |v|
     raise OptionParser::InvalidArgument, 'cache-sessions must be positive' unless v.positive?
     server_options[:cache_sessions] = v
@@ -87,6 +89,7 @@ begin
   if listen
     abort 'Stdin generation options cannot be used with --listen' unless generation_options.empty?
     abort 'draft file not found' if draft && !File.file?(draft)
+    abort 'vision projector not found' if server_options[:mmproj] && !File.file?(server_options[:mmproj])
     require_relative '../lib/citron/server'
     Citron::Server.listen(model, context_size: context_size, gpu_index: gpu_index, draft: draft, looped: looped, langfix: langfix, max_output_tokens: limit, **request_defaults, **server_options) do |server|
       %w[INT TERM].each { |signal| trap(signal) { server.shutdown } }

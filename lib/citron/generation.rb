@@ -50,7 +50,8 @@ module Citron
       raise ArgumentError, "prompt has #{ids.size} tokens but the context holds #{capacity}" if available.negative?
       return if available.zero?
       limit = [limit || capacity, available].min
-      batch = prefill_batch || Qwen4.prefill_batch(ids.size, model: model, capacity: capacity, verifier: !!draft, looped: looped)
+      batch = prefill_batch || Qwen4.prefill_batch(ids.size, model: model, capacity: capacity, verifier: !!draft, looped: looped,
+                                                   device_bytes: Compute.device_memory(gpu_index).first)
       looped = Weights.loop_adapter(looped) if looped
       if draft
         speculative(model, vocab, ids, limit, draft, sampling, capacity, batch, seed, langfix: langfix, gpu_index: gpu_index, looped: looped, width: width, confidence: confidence, adaptive: adaptive, &emit)
@@ -91,6 +92,7 @@ module Citron
       rng = Random.new(seed)
       graphs << Qwen4.new(model, [], capacity, logits: true, langfix: langfix, greedy: greedy, candidates: greedy ? 0 : top_k, sampling: sampling)
       phase = LangFixPhase.new(vocab,ids) if langfix
+      ExpertOffload.report(ExpertOffload.plan(graphs, gpu_index: gpu_index))
       with_groups(graphs, gpu_index) do |active|
         chain = active.map { |_,ctx,_| ctx }
         gib = 1024.0**3
@@ -190,12 +192,18 @@ module Citron
     def speculative(model, vocab, ids, limit, draft, sampling, capacity, batch, seed, langfix:, gpu_index:, looped:, width:, confidence:, adaptive:)
       adaptive = DFlash2::AdaptiveWindow.new if adaptive
       rng,draft_rng = Random.new(seed),Random.new(seed ^ 0x85ebca6b)
-      graph = DraftGraph.new(draft,width,target:model)
-      taps = graph.taps
+      # A qwen4exp file as the draft names the MTP block to draft with.
+      mtp = MTP.model(model,draft) if MTP.file?(draft)
+      graph = DraftGraph.new(draft,width,target:model) unless mtp
+      taps = graph ? graph.taps : []
       candidates = sampling.greedy_throughout? ? 1 : sampling.top_k
-      Qwen4Verifier.open(model,capacity,gpu_index:gpu_index,langfix:langfix,candidates:candidates,sampling:sampling,taps:taps,looped:looped,batch:batch,device_features:true,prompt_tokens:ids.size-1) do |v|
-        graph.run(buffers:v.draft_buffers) do |handle|
-          warn "#{v.device}, DFlash2 width #{width}, confidence #{confidence}, target input layers #{taps.join(',')}"
+      Qwen4Verifier.open(model,capacity,gpu_index:gpu_index,langfix:langfix,candidates:candidates,sampling:sampling,taps:taps,looped:looped,batch:batch,device_features:true,prompt_tokens:ids.size-1,companion_bytes:graph ? graph.arena_bytes : 0,mtp:mtp) do |v|
+        drafting = lambda do |handle|
+          if mtp
+            warn "#{v.device}, MTP block of #{File.basename(mtp.path)}, up to #{[width-1,MTP::STEPS].min} draft tokens, confidence #{confidence}, survival #{MTP::SURVIVAL}"
+          else
+            warn "#{v.device}, DFlash2 width #{width}, confidence #{confidence}, target input layers #{taps.join(',')}"
+          end
           start = clock
           times = Hash.new(0.0) if ENV['CITRON_PROFILE_PROMPT']=='full'
           timed_tokens = 0
@@ -205,7 +213,7 @@ module Citron
               v.accumulate_prefill_times(times)
               timed_tokens += n
             end
-            next if pos+n<=ids.size-2048
+            next if mtp || pos+n<=ids.size-2048
             injection_start = clock
             retained = [n-2048,0].max
             ([ids.size-2048-pos,0].max...n).step(32) do |offset|
@@ -237,6 +245,7 @@ module Citron
             elapsed.each { |name,time| warn "%.3f ms/round %s" % [time*1000/rounds,name] }
           end
         end
+        mtp ? drafting.call(MTP::Drafter.new(v)) : graph.run(buffers:v.draft_buffers,&drafting)
       end
     end
   end

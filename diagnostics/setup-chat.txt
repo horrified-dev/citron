@@ -1,0 +1,44 @@
+<|im_start|>system
+You are a helpful assistant. Answer briefly and say when you are unsure.<|im_end|>
+<|im_start|>user
+my laptop fan is loud all the time since yesterday, what should i check first?<|im_end|>
+<|im_start|>assistant
+<think>
+The user reports a sudden change, so something started using the processor or the airflow got worse. Start with what is cheap to check: a runaway process, then dust, then power settings.
+</think>
+
+Start with the cheap checks, in this order:
+
+1. **A busy process.** Open the task manager (or `top` in a terminal) and sort by CPU. A browser tab, an indexer or an update that hangs is the usual cause when the noise starts overnight.
+2. **Blocked vents.** Check that the intake underneath is free and not full of dust.
+3. **Power mode.** A "performance" profile keeps the fan up even when the machine is idle.
+
+If nothing uses the CPU and the vents are clear, tell me the model and I can be more specific.<|im_end|>
+<|im_start|>user
+ok it was a browser tab. different question, can you turn this into a table? apples 3 kr each, pears 4 kr each, i bought 5 apples and 2 pears<|im_end|>
+<|im_start|>assistant
+| Item | Price each | Quantity | Total |
+|---|---:|---:|---:|
+| Apples | 3 kr | 5 | 15 kr |
+| Pears | 4 kr | 2 | 8 kr |
+| **Sum** | | | **23 kr** |<|im_end|>
+<|im_start|>user
+tack! kan du förklara kort vad en hashtabell är?<|im_end|>
+<|im_start|>assistant
+En hashtabell lagrar par av nyckel och värde. En hashfunktion räknar om nyckeln till ett index i en vektor, så att man kan slå upp, lägga till och ta bort värden på i genomsnitt konstant tid. Två nycklar kan hamna på samma index; det kallas en kollision och löses till exempel med en lista per index eller genom att leta vidare till nästa lediga plats.<|im_end|>
+<|im_start|>user
+Write a shell one-liner that counts the lines of every .rb file under the current directory, largest first.<|im_end|>
+<|im_start|>assistant
+```sh
+find . -name '*.rb' -print0 | xargs -0 wc -l | sort -rn | head -20
+```
+
+`wc -l` prints a `total` line as well; it sorts to the top. Drop it with `| grep -v ' total$'` if you only want the files.<|im_end|>
+<|im_start|>user
+What is the capital of Australia, and is it the largest city?<|im_end|>
+<|im_start|>assistant
+Canberra is the capital. It is not the largest city: Sydney is, followed by Melbourne. Canberra was built as a compromise between the two.<|im_end|>
+<|im_start|>user
+Kannst du mir in zwei Sätzen sagen, was der Unterschied zwischen TCP und UDP ist?<|im_end|>
+<|im_start|>assistant
+TCP baut eine Verbindung auf und stellt sicher, dass alle Daten vollständig und in der richtigen Reihenfolge ankommen. UDP schickt einzelne Pakete ohne Verbindung und ohne Garantie, ist dafür aber schneller und einfacher, was zum Beispiel für Sprache, Video und Spiele genügt.<|im_end|>

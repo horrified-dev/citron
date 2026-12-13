@@ -1,5 +1,6 @@
 require_relative 'qwen4_verifier'
 require_relative 'draft_graph'
+require_relative 'qwen4_mtp'
 
 module Citron
   module DFlash2
@@ -82,7 +83,11 @@ module Citron
         end
         t = Process.clock_gettime(Process::CLOCK_MONOTONIC)
         round_start = t if adaptive
-        proposals = DFlash2.propose(handle,pos,anchor,width,sampling,draft_rng,confidence,adaptive)
+        proposals = if handle.respond_to?(:propose)
+                      handle.propose(pos,anchor,width,sampling,draft_rng,confidence,adaptive)
+                    else
+                      DFlash2.propose(handle,pos,anchor,width,sampling,draft_rng,confidence,adaptive)
+                    end
         elapsed[:inject_and_draft] += Process.clock_gettime(Process::CLOCK_MONOTONIC)-t
         t = Process.clock_gettime(Process::CLOCK_MONOTONIC)
         block = [anchor]+proposals.map(&:first)

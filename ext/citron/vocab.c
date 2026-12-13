@@ -27,6 +27,10 @@ static const struct llama_vocab *vocabulary(VALUE value) {
 static VALUE vocab_open(VALUE self, VALUE path) {
     struct llama_model_params params = llama_model_default_params();
     params.vocab_only = true;
+    // A vocabulary needs no device, and listing none keeps llama.cpp from
+    // starting its GPU backends.
+    static ggml_backend_dev_t no_devices[] = {NULL};
+    params.devices = no_devices;
     struct llama_model **model;
     VALUE result = TypedData_Make_Struct(vocab_class, struct llama_model *, &model_type, model);
     *model = llama_model_load_from_file(StringValueCStr(path), params);

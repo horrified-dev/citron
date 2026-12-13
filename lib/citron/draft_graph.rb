@@ -9,6 +9,8 @@ module Citron
     MATRIX_FORMAT = {'BF16'=>16, 'Q8_0'=>40, 'Q6_K'=>46}.freeze
     attr_reader :taps
 
+    def arena_bytes = @words*4
+
     def initialize(path,width,target:nil)
       @model = GGUF.new(path)
       meta = @model.metadata
@@ -223,7 +225,8 @@ module Citron
         raise "unsupported draft tensor #{name}: #{t.dims} #{t.type}" unless t.dims==dims && formats.include?(t.type)
       end
       core = %w[Q8_0]
-      check.call('token_embd.weight',[2048,@vocab],%w[BF16 Q5_K Q6_K Q8_0 F16 F32])
+      # The CPU decodes embedding rows with ggml, whatever their quantization.
+      check.call('token_embd.weight',[2048,@vocab],%w[BF16 Q5_K Q6_K Q8_0 IQ4_NL F16 F32])
       check.call('fc.weight',[10240,2048],core)
       check.call('output.weight',[2048,@vocab],MATRIX_FORMAT.keys)
       %w[enc.output_norm output_norm].each { |name| check.call(name+'.weight',[2048],%w[F32]) }

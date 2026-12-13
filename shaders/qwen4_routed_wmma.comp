@@ -15,6 +15,7 @@ layout(constant_id=1) const uint second_format=44;
 layout(push_constant) uniform Params {uint x,qx,outvec,cols,a,b,residual,inv,tables,rows,ids,first_stride,second_stride,slot_input,used,order;} p;
 #include "tile_dot.glsl"
 #define MAT(T,U) coopmat<T,gl_ScopeSubgroup,16,16,U>
+#include "coop_layout.glsl"
 shared uint activations[64*36], gate[64*36], up[64*36];
 shared uint jobs[64];
 
@@ -84,7 +85,7 @@ void main() {
     // Adjacent lanes own adjacent output channels. Each 16-lane group holds
     // a complete 32-channel Q8 block for one routed job.
     [[unroll]] for(uint i=0;i<2;i++) [[unroll]] for(uint e=0;e<8;e++) {
-        uint t=(wave/2)*32+i*16+e*2+lane/16,row=row0+(wave%2)*32+lane%16;
+        uint t=(wave/2)*32+i*16+COOP_ROW(e,lane),row=row0+(wave%2)*32+lane%16;
         uint job=jobs[min(t,n-1)];
         if(second_format==0) {
             if(t<n) {

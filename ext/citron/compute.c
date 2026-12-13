@@ -154,6 +154,30 @@ static VALUE r_upload_region(VALUE self, VALUE ctx, VALUE owner, VALUE offset) {
     return INT2NUM(citron_upload_region(gpu(ctx), gpu(owner), NUM2UINT(offset)));
 }
 
+static VALUE r_host_ranges(VALUE self, VALUE ctx, VALUE ranges, VALUE count) {
+    Check_Type(ranges, T_STRING);
+    uint32_t n = NUM2UINT(count);
+    if ((size_t)RSTRING_LEN(ranges) != (size_t)n * 16) rb_raise(rb_eArgError, "expected offset and size pairs");
+    return INT2NUM(citron_host_ranges(gpu(ctx), (const uint64_t *)RSTRING_PTR(ranges), n));
+}
+
+static VALUE r_host_bytes(VALUE self, VALUE ctx) {
+    return ULL2NUM(citron_host_bytes(gpu(ctx)));
+}
+
+// [free device-local bytes, free system-memory bytes, sparse page size]
+static VALUE r_device_memory(VALUE self, VALUE gpu_index) {
+    int index = NIL_P(gpu_index) ? -1 : NUM2INT(gpu_index);
+    uint64_t out[3] = {0};
+    char device_error[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE + 128];
+    int status = citron_device_memory(index, out, device_error);
+    if (status) {
+        if (device_error[0]) rb_raise(rb_eRuntimeError, "%s", device_error);
+        rb_raise(rb_eRuntimeError, "Vulkan returned %d", status);
+    }
+    return rb_ary_new_from_args(3, ULL2NUM(out[0]), ULL2NUM(out[1]), ULL2NUM(out[2]));
+}
+
 static VALUE r_upload(VALUE self, VALUE ctx) {
     return INT2NUM(citron_upload(gpu(ctx)));
 }
@@ -296,6 +320,9 @@ void citron_init_compute(VALUE citron) {
     rb_define_singleton_method(mod, "host_table_offset", r_host_table_offset, 1);
     rb_define_singleton_method(mod, "upload_region", r_upload_region, 3);
     rb_define_singleton_method(mod, "upload", r_upload, 1);
+    rb_define_singleton_method(mod, "host_ranges", r_host_ranges, 3);
+    rb_define_singleton_method(mod, "host_bytes", r_host_bytes, 1);
+    rb_define_singleton_method(mod, "device_memory", r_device_memory, 1);
     rb_define_singleton_method(mod, "finish", r_finish, 1);
     rb_define_singleton_method(mod, "run", r_run, 1);
     rb_define_singleton_method(mod, "begin_prompt", r_begin_prompt, 1);

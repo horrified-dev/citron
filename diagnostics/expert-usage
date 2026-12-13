@@ -1,0 +1,78 @@
+#!/usr/bin/env ruby
+# Count how often each layer routes to each expert while the target reads
+# text files. ExpertOffload keeps the least-used experts in system memory on
+# boards that cannot hold the whole model. A run adds to the counts already
+# in OUTPUT, so a profile can grow from several corpora.
+require_relative '../lib/citron'
+
+abort "usage: #{$0} QWEN4_FIRST_SHARD.gguf OUTPUT.bin TOKENS_PER_FILE TEXT..." unless ARGV.size >= 4
+
+module Citron
+  # Unfused scalar decode: the top-k operation leaves each layer's expert IDs
+  # in the arena, and the schedule copies them back with the output.
+  class ExpertUsageGraph < Qwen4CompletionGraph
+    attr_reader :layers
+
+    def initialize(model, layers, *rest, **options)
+      @layers = layers.to_a
+      super
+    end
+
+    def expert_ids
+      @expert_ids ||= @dispatches.select { |kernel,_,args| kernel.zero? && args[0] == 8 }.map { |_,_,args| [args[2],args[5]] }
+    end
+
+    private
+
+    def apply_row_units(ops, rows, **) = ops
+    def extra_transfer_ranges = super + expert_ids
+
+    def record_aux_outputs(ctx, width)
+      super
+      expert_ids.each { |offset,words| Compute.output(ctx, offset*4, words*4) }
+    end
+  end
+end
+
+include Citron
+path, output, limit, *texts = ARGV
+limit = Integer(limit)
+model = GGUF.new(path)
+vocab = Vocab.open(path)
+layers = model.metadata.fetch('qwen4exp.block_count')-model.metadata.fetch('qwen4exp.nextn_predict_layers')
+experts = model.metadata.fetch('qwen4exp.expert_count')
+counts = ExpertOffload.usage(layers,experts,output) || Array.new(layers*experts,0)
+groups = ExpertUsageGraph.groups(model,0...layers,[limit,1024].max,1,split_ffn:false,prompt_tokens:nil,prompt_cache_layer:layers-1)
+abort 'expected one router per layer' unless groups.sum { |g| g.expert_ids.size } == layers
+embedding = Qwen4Embedding.new(model)
+open_groups = lambda do |active,&work|
+  next work.call(active) if active.size == groups.size
+  graph = groups.fetch(active.size)
+  previous = [active.last[1],active.last[0].output] unless active.empty?
+  graph.run(resident:true,previous:previous,readback:active.size+1 == groups.size) do |ctx,arena,device|
+    warn device if active.empty?
+    open_groups.call(active+[[graph,ctx,arena]],&work)
+  end
+end
+open_groups.call([]) do |active|
+  chain = active.map { |_,ctx,_| ctx }
+  texts.each do |file|
+    # Each file starts again at position zero and overwrites the earlier rows.
+    ids = Vocab.tokens(vocab,File.binread(file)).first(limit)
+    ids.each_with_index do |id,pos|
+      embedding.write_inputs(active,[id])
+      active.each { |graph,_,arena| arena[graph.position*4,4] = [pos].pack('L<') }
+      Compute.check(Compute.run_chain(chain,active.size,0))
+      active.each do |graph,_,arena|
+        graph.layers.zip(graph.expert_ids) do |layer,(offset,words)|
+          arena[offset*4,words*4].unpack('L<*').each { |expert| counts[layer*experts+expert] += 1 }
+        end
+      end
+    end
+    # The counts are on disk before the line that reports them.
+    ExpertOffload.write_usage(output,layers,experts,counts)
+    warn "#{File.basename(file)}: #{ids.size} tokens"
+  end
+end
+embedding.close
+Vocab.close(vocab)
