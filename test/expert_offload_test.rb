@@ -153,9 +153,171 @@ class ExpertOffloadTest < Minitest::Test
     plan = Citron::ExpertOffload.assign([graph], 45*PAGE, 1 << 40, PAGE, [5,1,4,3], resident: 60)
     entry = plan.residency.instance_variable_get(:@entries).first
     assert_equal [[200*PAGE,PAGE]], entry.caches
-    # Expert 1 left with the plan. Experts 3, 2 and 0 follow in that order.
-    assert_equal [[8+30,10],[8+20,10],[8,10]], entry.queue
+    # Expert 1 left with the plan. Experts 3, 2 and 0 follow in that order,
+    # each with its number.
+    assert_equal [[8+30,10,3],[8+20,10,2],[8,10,0]], entry.queue
     assert_equal 60, plan.residency.resident
+  end
+
+  Following = Citron::ExpertOffload::Following
+
+  # One layer of four experts of ten pages: 0 and 1 in system memory, 2 and
+  # 3 on the device, and the usage map prefers them in that order. The map
+  # counts for `weight` reads of the layer, which is ten rows of these tests.
+  def following(prior: [1,2,3,4], host: [[8,10,0],[18,10,1]], queue: [[28,10,2],[38,10,3]], index: (host+queue).sort, weight: 10, **options)
+    trades = []
+    entry = Following::Entry.new(:a, host, queue, index)
+    keeper = stub_const(Following, :PRIOR, weight) do
+      Following.new([entry], prior, 4, PAGE, **options) { |graph,trade| trades << trade }
+    end
+    [keeper, entry, trades]
+  end
+
+  def decode(keeper, rows, experts)
+    rows.times do
+      keeper.note(0, experts)
+      keeper.step(1)
+    end
+  end
+
+  def test_an_expert_in_use_trades_places_with_the_least_used_on_the_device
+    keeper, entry, trades = following
+    decode(keeper, Following::INTERVAL, [0,0,3,3])
+    # Expert 0 comes to the device and expert 2, unused, leaves it.
+    assert_equal [[[28*PAGE,8*PAGE,10*PAGE]]], trades
+    assert_equal [[18,10,1],[28,10,2]], entry.host
+    assert_equal [[8,10,0],[38,10,3]].sort, entry.queue.sort
+    assert_equal 10, keeper.moved
+    assert_equal 1, keeper.rearrangements
+  end
+
+  def test_nothing_moves_before_the_interval_or_without_a_bargain
+    keeper, _, trades = following
+    decode(keeper, Following::INTERVAL-1, [0,0,3,3])
+    assert_empty trades
+    # Experts 1 and 2 are in use alike: no trade is worth its transfer.
+    keeper, _, trades = following
+    decode(keeper, Following::INTERVAL, [1,2,3,3])
+    assert_empty trades
+    # An expert the rows reached only a few times stays where it is.
+    keeper, _, trades = following
+    decode(keeper, Following::INTERVAL-3, [3])
+    decode(keeper, 3, [0])
+    assert_empty trades
+  end
+
+  def test_the_usage_map_orders_the_experts_that_the_rows_did_not_reach
+    keeper, entry, trades = following(prior: [1,2,9,3], queue: [[28,10,2],[38,10,3]])
+    decode(keeper, Following::INTERVAL, [0])
+    # Neither expert on the device was used; the map's favourite stays.
+    assert_equal [[[38*PAGE,8*PAGE,10*PAGE]]], trades
+    assert_equal [[8,10,0],[28,10,2]].sort, entry.queue.sort
+  end
+
+  def test_a_rearrangement_moves_no_more_than_its_budget
+    stub_const(Following, :BUDGET, 4*PAGE) do
+      keeper, entry, trades = following
+      decode(keeper, Following::INTERVAL, [0,0,0,1])
+      assert_equal [[[28*PAGE,8*PAGE,4*PAGE]]], trades
+      # The rest of expert 0 follows with the next rows.
+      assert_equal [[12,6,0],[18,10,1],[28,4,2]], entry.host
+      decode(keeper, Following::INTERVAL, [0,0,0,1])
+      assert_equal [[32*PAGE,12*PAGE,4*PAGE]], trades.last
+    end
+  end
+
+  def test_runs_of_unequal_length_pair_page_for_page
+    keeper, entry, trades = following(host: [[8,14,0]], queue: [[28,10,2],[38,10,3]], prior: [1,2,3,4])
+    decode(keeper, Following::INTERVAL, [0])
+    assert_equal [[[28*PAGE,8*PAGE,10*PAGE],[38*PAGE,18*PAGE,4*PAGE]]], trades
+    assert_equal [[28,10,2],[38,4,3]], entry.host
+    assert_equal [[8,14,0],[42,6,3]].sort, entry.queue.sort
+  end
+
+  def test_pages_that_the_context_returned_are_known_by_their_place
+    # Residency hands pages back as [page, pages], without the expert.
+    keeper, entry, trades = following(queue: [[30,8],[28,2],[38,10,3]], index: [[8,10,0],[18,10,1],[28,10,2],[38,10,3]])
+    decode(keeper, Following::INTERVAL, [0,0,3,3])
+    assert_equal 10*PAGE, trades.flatten(1).sum(&:last)
+    assert_equal [[18,10,1],[28,10,2]], entry.host
+  end
+
+  def test_use_that_stops_fades
+    keeper, entry, trades = following
+    decode(keeper, Following::INTERVAL, [0,0,3,3])
+    # The conversation turns to experts 1 and 2: 0 and 3 give way in time.
+    8.times { decode(keeper, Following::INTERVAL, [1,1,2,2]) }
+    assert_equal [1,2], entry.queue.map(&:last).uniq.sort
+    assert_equal [0,3], entry.host.map(&:last).uniq.sort
+    assert_operator trades.size, :>=, 2
+  end
+
+  def test_a_prompt_counts_for_a_few_rows_however_long_it_is
+    stub_const(Following, :BUDGET, 10*PAGE) do
+      keeper, entry, trades = following
+      # Two batches of 2,048 rows that all routed to expert 0: nothing
+      # moves until the prompt has been read,
+      2.times { keeper.count(0, [16_384,0,0,0]); keeper.step(2048, settle: false) }
+      assert_empty trades
+      keeper.step(0)
+      assert_equal [[[28*PAGE,8*PAGE,10*PAGE]]], trades
+      # and then fewer decoded rows than that, on expert 1: it is next,
+      decode(keeper, Following::INTERVAL, [1,1,1,1])
+      assert_equal [[38*PAGE,18*PAGE,10*PAGE]], trades.last
+      # and as rows are decoded the prompt gives way, which returns expert 3.
+      3.times { decode(keeper, Following::INTERVAL, [1,1,3,3]) }
+      assert_equal [1,3], entry.queue.map(&:last).uniq.sort
+    end
+  end
+
+  def test_the_usage_map_counts_for_a_number_of_rows
+    # At its real weight the map outweighs a few rows on an expert it rates low
+    keeper, _, trades = following(weight: Following::PRIOR)
+    decode(keeper, Following::INTERVAL, [0])
+    assert_empty trades
+    # until the rows are many.
+    decode(keeper, Following::INTERVAL, [0,0,0,0])
+    assert_equal [[[28*PAGE,8*PAGE,10*PAGE]]], trades
+  end
+
+  def test_a_device_without_memory_to_work_through_turns_it_off
+    keeper, _, trades = following(ready: ->(_graph) { false })
+    _, err = capture_io { decode(keeper, 2*Following::INTERVAL, [0,0,3,3]) }
+    assert_empty trades
+    assert_equal 1, err.scan('expert following: off').size
+  end
+
+  def test_the_plan_follows_graphs_that_report_their_routing
+    reporting = Struct.new(:expert_tensors, :host_ranges, :report_routing)
+    graph = reporting.new([[0,8*PAGE,STRIDE,4]])
+    plan = Citron::ExpertOffload.assign([graph], 8*PAGE, 1 << 40, PAGE, [5,1,4,3])
+    assert graph.report_routing
+    entry = plan.following.instance_variable_get(:@entries).first
+    assert_equal [[18,10,1]], entry.host
+    assert_equal [[38,10,3],[28,10,2],[8,10,0]], entry.queue
+    # Other graphs keep the map's choice.
+    plain = groups
+    assert_nil Citron::ExpertOffload.assign(plain, 3*(STRIDE-2*PAGE), 1 << 40, PAGE, [9,0,1,7, 0,5,5,2]).following
+  end
+
+  def test_following_can_be_turned_off
+    reporting = Struct.new(:expert_tensors, :host_ranges, :report_routing)
+    graph = reporting.new([[0,8*PAGE,STRIDE,4]])
+    ENV['CITRON_EXPERT_FOLLOWING'] = 'off'
+    assert_nil Citron::ExpertOffload.assign([graph], 10*PAGE, 1 << 40, PAGE, [5,1,4,3]).following
+    refute graph.report_routing
+  ensure
+    ENV.delete('CITRON_EXPERT_FOLLOWING')
+  end
+
+  def stub_const(owner, name, value)
+    old = owner.const_get(name)
+    owner.send(:remove_const, name)
+    owner.const_set(name, value)
+    yield
+  ensure
+    owner.send(:remove_const, name)
+    owner.const_set(name, old)
   end
 
   def test_resident_context_setting

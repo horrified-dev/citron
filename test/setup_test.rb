@@ -1,4 +1,5 @@
 require 'minitest/autorun'
+require 'socket'
 require 'stringio'
 require 'tmpdir'
 require_relative '../lib/citron/setup'
@@ -7,9 +8,10 @@ class SetupTest < Minitest::Test
   Setup = Citron::Setup
 
   def model(own_table: true, dir: '/data/models')
+    table = Setup::Table.new(path: "#{dir}/#{own_table ? 'Qwen4-35B-A3B-UD-IQ3_XXS' : 'Other'}-00002-of-00002.gguf",
+                             type: own_table ? 'IQ4_NL' : 'Q8_0', bytes: 10 << 30, own: own_table)
     Setup::Model.new(path: "#{dir}/Qwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf", name: 'Qwen4-35B-A3B-UD-IQ3_XXS', bytes: 16 << 30,
-                     context: 1_048_576, table: "#{dir}/#{own_table ? 'Qwen4-35B-A3B-UD-IQ3_XXS' : 'Other'}-00002-of-00002.gguf",
-                     own_table: own_table, mtp: true, layers: 40, experts: 256)
+                     context: 1_048_576, table: table.path, shard: table.path, tables: [table], mtp: true, layers: 40, experts: 256)
   end
 
   def test_the_script_is_named_after_the_model
@@ -63,7 +65,9 @@ class SetupTest < Minitest::Test
               Setup.stub(:servers, []) do
                 Setup.stub(:board, {free: 15 << 30, host: 16 << 30, vision_gpu: true}) do
                   Setup.stub(:trial, trial) do
-                    Setup::Wizard.new(Setup::Screen.new(StringIO.new(answers), output), root: root).run
+                    Setup.stub(:missing_drafts, []) do
+                      Setup::Wizard.new(Setup::Screen.new(StringIO.new(answers), output), root: root).run
+                    end
                   end
                 end
               end
@@ -75,6 +79,7 @@ class SetupTest < Minitest::Test
       assert script.end_with?(%(--model "$MODEL" --context-size 262144 --draft "$DRAFT" "$@"\n))
       assert_includes script, '#   experts   all on the board'
       assert File.executable?(File.join(root, 'run_qwen4_35b_a3b_ud_iq3_xxs.sh'))
+      assert File.directory?(File.join(root, 'draft'))
     end
     text = output.string
     assert_includes text, 'failed: the graphs need 13.900 GiB more device memory than the board has free'
@@ -134,15 +139,95 @@ class SetupTest < Minitest::Test
     end
   end
 
+  # A GGUF file with one tensor and no data, which is all that the search
+  # for tables reads. A second shard says so in split.no.
+  def gguf(path, tensor, type)
+    string = ->(text) { [text.bytesize].pack('Q<')+text }
+    split = path.end_with?('-00002-of-00002.gguf') ? string.call('split.no')+[2,1].pack('L<S<') : ''
+    File.binwrite(path, 'GGUF'+[3,1,split.empty? ? 0 : 1].pack('L<Q<Q<')+split+string.call(tensor)+[2,128,4].pack('L<Q<Q<')+[type,0].pack('L<Q<'))
+  end
+
+  def test_a_model_may_read_its_own_table_or_a_q8_table_from_its_folder
+    Dir.mktmpdir do |dir|
+      first = File.join(dir, 'Model-Q4-00001-of-00002.gguf')
+      gguf(first, 'token_embd.weight', 7)
+      gguf(File.join(dir, 'Model-Q4-00002-of-00002.gguf'), 'per_layer_token_embd.weight', 20)
+      gguf(File.join(dir, 'Model-engram-Q8_0.gguf_file'), 'per_layer_token_embd.weight', 8)
+      # A copy of the same table, a smaller table of another model and a file that is no table.
+      gguf(File.join(dir, 'Other-00002-of-00002.gguf'), 'per_layer_token_embd.weight', 8)
+      gguf(File.join(dir, 'Small-00002-of-00002.gguf'), 'per_layer_token_embd.weight', 20)
+      File.write(File.join(dir, 'Model-engram-Q8_0.gguf.done'), '')
+      tables = Setup.tables_for(first)
+      assert_equal %w[Model-Q4-00002-of-00002.gguf Model-engram-Q8_0.gguf_file], tables.map { |table| File.basename(table.path) }
+      assert_equal [%w[IQ4_NL] + [true], %w[Q8_0] + [false]], tables.map { |table| [table.type, table.own] }
+      assert_equal "the model's own", tables.first.label
+      # A model without a second shard borrows the Q8_0 table,
+      alone = File.join(dir, 'Model-IQ3-00001-of-00002.gguf')
+      gguf(alone, 'token_embd.weight', 7)
+      assert_equal %w[Model-engram-Q8_0.gguf_file], Setup.tables_for(alone).map { |table| File.basename(table.path) }
+      # and for llama.cpp a neighbour's second shard: the file that is not numbered as one will not do.
+      assert_equal 'Model-Q4-00002-of-00002.gguf', File.basename(Setup.shard_for(alone))
+      assert_equal 'Model-Q4-00002-of-00002.gguf', File.basename(Setup.shard_for(first))
+    end
+  end
+
+  def test_page_one_asks_which_table_when_there_is_a_choice
+    own = model
+    engram = Setup::Table.new(path: '/data/models/Qwen4-35B-A3B-engram-Q8_0.gguf_file', type: 'Q8_0', bytes: 20 << 30, own: false)
+    own.tables << engram
+    output = StringIO.new
+    remembered = {}
+    linked = []
+    Dir.mktmpdir do |root|
+      Setup.stub(:settings, {}) do
+        Setup.stub(:remember, ->(values) { remembered.merge!(values) }) do
+          Setup.stub(:models, [own]) do
+            Setup.stub(:link, ->(model) { linked << [model.table, model.linked?] }) do
+              wizard = Setup::Wizard.new(Setup::Screen.new(StringIO.new("1\n2\n"), output), root: root)
+              assert_equal :next, wizard.send(:model)
+            end
+          end
+        end
+      end
+    end
+    assert_includes output.string, 'Which n-gram table should it read?'
+    assert_match(/1\) the model's own +IQ4_NL +10\.0 GiB/, output.string)
+    assert_match(/2\) Qwen4-35B-A3B-engram-Q8_0\.gguf_file +Q8_0 +20\.0 GiB/, output.string)
+    assert_equal [[engram.path, false]], linked
+    assert_equal engram.path, remembered['table']
+    # The model keeps its second shard, so nothing is linked, and the script
+    # and the trials tell Citron which table to read.
+    script = Setup.script(Setup::Config.new(model: own, context: 131_072, drafter: Setup::Drafter.new(:none, nil, 'no drafter')))
+    assert_includes script, 'TABLE="/data/models/Qwen4-35B-A3B-engram-Q8_0.gguf_file"'
+    assert_includes script, 'export CITRON_TABLE="${CITRON_TABLE:-$TABLE}"'
+    assert_includes script, 'for file in "$MODEL" "$TABLE"; do'
+    refute_includes script, 'ln -sfn'
+    assert script.end_with?(%(--model "$MODEL" --context-size 131072 "$@"\n))
+    assert_equal({'CITRON_TABLE' => engram.path}, own.environment)
+  end
+
+  def test_a_model_without_a_second_shard_borrows_one_and_may_read_another_table
+    borrowed = model(own_table: false)
+    assert borrowed.linked?
+    assert_equal({}, borrowed.environment)
+    borrowed.table = '/data/models/Qwen4-35B-A3B-engram-Q8_0.gguf_file'
+    script = Setup.script(Setup::Config.new(model: borrowed, context: 131_072, drafter: Setup::Drafter.new(:none, nil, 'no drafter')))
+    assert_includes script, 'SHARD="/data/models/Other-00002-of-00002.gguf"'
+    assert_includes script, 'ln -sfn "$SHARD" "models/Qwen4-35B-A3B-UD-IQ3_XXS-00002-of-00002.gguf"'
+    assert_includes script, 'export CITRON_TABLE="${CITRON_TABLE:-$TABLE}"'
+    assert_includes script, 'for file in "$MODEL" "$SHARD" "$TABLE"; do'
+  end
+
   def test_a_borrowed_table_is_linked_and_checked_by_the_script
     config = Setup::Config.new(model: model(own_table: false), context: 262_144, vision: :gpu, projector: '/data/mmproj-F16.gguf',
                                drafter: Setup::Drafter.new(:mtp, File.join(Setup::ROOT, 'exp/mtp.gguf'), 'MTP block mtp.gguf'),
                                usage: File.join(Setup::ROOT, 'models/Qwen4-35B-A3B-UD-IQ3_XXS.expert-usage.bin'),
                                offload: Setup::Offload.new(4203, 5.441, 7.3), speed: 131.4)
     script = Setup.script(config, date: '2026-12-13')
-    assert_includes script, 'TABLE="/data/models/Other-00002-of-00002.gguf"'
-    assert_includes script, 'ln -sfn "$TABLE" "models/Qwen4-35B-A3B-UD-IQ3_XXS-00002-of-00002.gguf"'
-    assert_includes script, 'for file in "$MODEL" "$TABLE" "$DRAFT" "$MMPROJ"; do'
+    assert_includes script, 'SHARD="/data/models/Other-00002-of-00002.gguf"'
+    assert_includes script, 'ln -sfn "$SHARD" "models/Qwen4-35B-A3B-UD-IQ3_XXS-00002-of-00002.gguf"'
+    assert_includes script, 'for file in "$MODEL" "$SHARD" "$DRAFT" "$MMPROJ"; do'
+    refute_includes script, 'CITRON_TABLE'
     assert_includes script, '[ -f "$USAGE" ] && export CITRON_EXPERT_USAGE="${CITRON_EXPERT_USAGE:-$USAGE}"'
     assert_includes script, '#   experts   4,203 of 10,240 (5.441 GiB) in system memory'
     assert script.end_with?(%(exec bin/citron --listen "${LISTEN:-0.0.0.0:9931}" --model "models/Qwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf" ) +
@@ -182,6 +267,118 @@ class SetupTest < Minitest::Test
       first, larger = Setup.shortlist([flash, *mtp, none])
       assert_equal [flash, mtp[1], none], first
       assert_equal [mtp[0]], larger
+    end
+  end
+
+  # A server on a local port: /start redirects to /file, which honours a
+  # Range header. Yields the base URL and the request heads it received.
+  def serving(body)
+    server = TCPServer.new('127.0.0.1', 0)
+    heads = []
+    thread = Thread.new do
+      loop do
+        client = server.accept
+        head = +''
+        head << client.readpartial(4096) until head.include?("\r\n\r\n")
+        heads << head
+        if head.start_with?('GET /start ')
+          client.write("HTTP/1.1 302 Found\r\nLocation: /file\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+        elsif head.start_with?('GET /file ')
+          first = head[/^Range: bytes=(\d+)-/i, 1]
+          part = first ? body.byteslice(first.to_i..) : body
+          status = first ? "206 Partial Content\r\nContent-Range: bytes #{first}-#{body.bytesize-1}/#{body.bytesize}" : '200 OK'
+          client.write("HTTP/1.1 #{status}\r\nContent-Length: #{part.bytesize}\r\nConnection: close\r\n\r\n")
+          client.write(part)
+        else
+          client.write("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+        end
+        client.close
+      end
+    rescue IOError, SystemCallError
+      nil
+    end
+    yield "http://127.0.0.1:#{server.addr[1]}", heads
+  ensure
+    server&.close
+    thread&.join(2)
+  end
+
+  def test_a_download_follows_a_redirection_and_continues_a_partial_file
+    body = Random.new(7).bytes(300_000)
+    sha256 = Digest::SHA256.hexdigest(body)
+    Dir.mktmpdir do |dir|
+      serving(body) do |base, heads|
+        whole, seen = File.join(dir, 'whole.gguf'), []
+        Setup.fetch("#{base}/start", whole, bytes: body.bytesize, sha256: sha256) { |have| seen << have }
+        assert_equal body, File.binread(whole)
+        assert_equal body.bytesize, seen.last
+        refute File.exist?("#{whole}.part")
+        refute_match(/^Range:/i, heads.last)
+
+        resumed = File.join(dir, 'resumed.gguf')
+        File.binwrite("#{resumed}.part", body.byteslice(0, 100_000))
+        Setup.fetch("#{base}/start", resumed, bytes: body.bytesize, sha256: sha256)
+        assert_equal body, File.binread(resumed)
+        assert_match(/^Range: bytes=100000-/i, heads.last)
+      end
+    end
+  end
+
+  def test_a_download_that_does_not_match_its_checksum_or_is_refused_leaves_no_file
+    body = 'x'*5000
+    Dir.mktmpdir do |dir|
+      serving(body) do |base, _|
+        path = File.join(dir, 'bad.gguf')
+        error = assert_raises(Setup::Failure) { Setup.fetch("#{base}/file", path, bytes: body.bytesize, sha256: '0'*64) }
+        assert_match(/checksum/, error.message)
+        refute File.exist?(path)
+        refute File.exist?("#{path}.part")
+        error = assert_raises(Setup::Failure) { Setup.fetch("#{base}/nothing", path, bytes: body.bytesize, sha256: '0'*64) }
+        assert_match(/404/, error.message)
+        refute File.exist?(path)
+      end
+    end
+  end
+
+  def test_page_four_fetches_what_draft_lacks_and_goes_on_without_a_file_that_fails
+    fetched = []
+    fetch = lambda do |url, path, bytes:, sha256:, &progress|
+      fetched << url
+      raise Setup::Failure, 'the server answered 503 Service Unavailable' if url.end_with?('Q8_0.gguf') && url.include?('mtp-')
+      progress&.call(bytes)
+      File.write(path, 'x')
+    end
+    output = StringIO.new
+    Dir.mktmpdir do |root|
+      dir = File.join(root, 'draft')
+      FileUtils.mkdir_p(dir)
+      name, bytes, = Setup::DRAFTS.first
+      File.open(File.join(dir, name), 'wb') { |file| file.truncate(bytes) }      # already there, as a sparse file
+      Setup.stub(:settings, {}) do
+        Setup.stub(:fetch, fetch) do
+          Setup::Wizard.new(Setup::Screen.new(StringIO.new, output), root: root).send(:download, dir)
+        end
+      end
+      assert_equal Setup::DRAFTS[1..].map { |file, _, _| "#{Setup::DRAFT_REPO}/resolve/main/#{file}" }, fetched
+      assert File.exist?(File.join(dir, Setup::DRAFTS[1][0]))
+    end
+    text = output.string
+    assert_includes text, 'Downloading 2 drafter files (2.4 GiB) into draft/'
+    assert_match(/Qwen4-35B-A3B-DFlash2-Q8_0\.gguf +0\.5 GiB +done/, text)
+    assert_match(/mtp-Qwen4-35B-A3B-Q8_0\.gguf +1\.9 GiB +not downloaded: the server answered 503/, text)
+    assert_equal 3, Setup::DRAFTS.size
+    Setup::DRAFTS.each { |_, _, sha256| assert_match(/\A\h{64}\z/, sha256) }
+  end
+
+  def test_a_drafter_that_is_in_two_folders_is_timed_once_from_the_first
+    Dir.mktmpdir do |root|
+      dirs = %w[draft exp].map { |name| File.join(root, name).tap { |dir| FileUtils.mkdir_p(dir) } }
+      dirs.each { |dir| File.write(File.join(dir, 'mtp.gguf'), 'same') }
+      File.write(File.join(dirs[1], 'other.gguf'), 'different')
+      Setup.stub(:drafter, ->(path) { Setup::Drafter.new(:mtp, path, File.basename(path)) }) do
+        found = Setup.drafters(model, dirs)
+        assert_equal [File.realpath(File.join(dirs[0], 'mtp.gguf')), File.realpath(File.join(dirs[1], 'other.gguf')), nil], found.map(&:path)
+      end
     end
   end
 

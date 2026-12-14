@@ -168,6 +168,17 @@ static VALUE r_swap_ranges(VALUE self, VALUE ctx, VALUE triples, VALUE count) {
     return INT2NUM(citron_swap_ranges(gpu(ctx), (const uint64_t *)RSTRING_PTR(triples), n));
 }
 
+static VALUE r_exchange_ranges(VALUE self, VALUE ctx, VALUE triples, VALUE count) {
+    Check_Type(triples, T_STRING);
+    uint32_t n = NUM2UINT(count);
+    if ((size_t)RSTRING_LEN(triples) != (size_t)n * 24) rb_raise(rb_eArgError, "expected two offsets and a size per range");
+    return INT2NUM(citron_exchange_ranges(gpu(ctx), (const uint64_t *)RSTRING_PTR(triples), n));
+}
+
+static VALUE r_exchange_ready(VALUE self, VALUE ctx) {
+    return INT2NUM(citron_exchange_ready(gpu(ctx)));
+}
+
 static VALUE r_host_bytes(VALUE self, VALUE ctx) {
     return ULL2NUM(citron_host_bytes(gpu(ctx)));
 }
@@ -330,6 +341,8 @@ void citron_init_compute(VALUE citron) {
     rb_define_singleton_method(mod, "host_ranges", r_host_ranges, 3);
     rb_define_singleton_method(mod, "host_bytes", r_host_bytes, 1);
     rb_define_singleton_method(mod, "swap_ranges", r_swap_ranges, 3);
+    rb_define_singleton_method(mod, "exchange_ranges", r_exchange_ranges, 3);
+    rb_define_singleton_method(mod, "exchange_ready", r_exchange_ready, 1);
     rb_define_singleton_method(mod, "device_memory", r_device_memory, 1);
     rb_define_singleton_method(mod, "finish", r_finish, 1);
     rb_define_singleton_method(mod, "run", r_run, 1);

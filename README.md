@@ -33,7 +33,7 @@ Download the GSQ-RCO model files from [ISTA-DASLab](https://huggingface.co/ISTA-
 
 Citron also supports [Unsloth's UD-IQ4_XS or UD-Q4_K_M files](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF).
 
-Set `model` to the path of the first shard. Citron finds the second shard in the same directory.
+Set `model` to the path of the first shard. Citron finds the second shard in the same directory. `CITRON_TABLE=/path/to/file.gguf` makes it read the n-gram table from another file instead, such as the Q8_0 table beside a model that ships a smaller one; the second shard must still be there, because llama.cpp, which reads the vocabulary, opens it.
 
 ```sh
 model=/path/to/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf
@@ -52,6 +52,8 @@ llama-quantize --tensor-type 'selector_.*=bf16' Qwen4-35B-A3B-DFlash2-BF16.gguf 
 
 Add `--draft "$draft_gguf"` to either Citron command below to enable DFlash2.
 
+The Q8_0 file made this way is also [on the Hub, ready-made](https://huggingface.co/pinkpink96/Qwen4-35B-A3B-MTP-DFlash2-GGUF), and `./setup.sh` downloads it.
+
 ### Optional MTP Drafter
 
 Qwen4-35B-A3B carries a multi-token prediction (MTP) block: one more layer that reads the trunk's hidden state and predicts the token after the next. Citron can draft with it instead of DFlash2. Pass `--draft` a Qwen4 GGUF that contains the block (`blk.40.nextn.*`), which may be the model file itself or a file holding only the block.
@@ -64,6 +66,8 @@ llama-quantize --tensor-type 'hc_.*=q8_0' --tensor-type 'indexer\..*=q8_0' --ten
   --tensor-type 'attn_(q|k|v|output)\.=q4_k' --tensor-type 'eh_proj=q4_k' \
   mtp-bf16.gguf mtp-Qwen4-35B-A3B-Q4_K.gguf Q4_K_M
 ```
+
+Exports of the current block made this way, in this Q4_K mixture and in Q8_0, are in [the same repository](https://huggingface.co/pinkpink96/Qwen4-35B-A3B-MTP-DFlash2-GGUF), and `./setup.sh` downloads them.
 
 The block needs about 0.8 GiB of board memory at a 256K-token context. It cannot be combined with the three-pass adapter. Three environment variables tune it:
 
@@ -98,10 +102,10 @@ Download Jason Titus’s [three-pass adapter](https://huggingface.co/sliderforth
 
 `./setup.sh` leads through six pages and writes a run script for this machine, such as `run_qwen4_35b_a3b_ud_iq3_xxs.sh`:
 
-1. **Model.** The Qwen4 GGUFs in `models/`, in the folders its links point to, and in the folders that `CITRON_MODELS` lists (separated by colons). A model without a second shard borrows the Q8_0 n-gram table of a neighbour.
+1. **Model.** The Qwen4 GGUFs in `models/`, in the folders its links point to, and in the folders that `CITRON_MODELS` lists (separated by colons). A model's second shard is its n-gram table. Every quantization can also read the Q8_0 table, so a model whose own table is smaller lets you choose between the two, and the run script then sets `CITRON_TABLE`. The Q8_0 table may be the second shard of a neighbour or a file of its own with `engram` in its name. A model without a second shard borrows a neighbour's through links in `models/`.
 2. **Context size**, from 131K tokens to the model's limit.
 3. **Images**: off, or a vision projector with its encoder on the CPU or on the GPU.
-4. **Drafter calibration.** Each usable drafter file in `exp/` or beside the model, and no drafter, serves the same three requests with the settings so far, and the fastest is proposed. Allow about half a minute for each.
+4. **Drafter calibration.** Setup keeps the drafters in `draft/`. Those that are not there yet (the DFlash2 drafter and the MTP block in two sizes, 3.5 GiB together) come from [a repository on the Hugging Face Hub](https://huggingface.co/pinkpink96/Qwen4-35B-A3B-MTP-DFlash2-GGUF); a download that stops is continued by the next run, and each file is checked against its SHA-256. Each usable drafter file in `draft/`, in `exp/` or beside the model, and no drafter, then serves the same three requests with the settings so far, and the fastest is proposed. Allow about half a minute for each.
 5. **Expert map**, on a board that cannot hold every expert. The model answers ten everyday requests, Citron counts which experts it routes to on those answers and on text from this machine (and from a folder of yours, if you name one), and the least used ones become the ones in system memory. The map is kept only if it beats the shipped one on samples it has not seen. This takes about four minutes.
 6. **Run script.** It records the choices and what was measured, and starts the server; `LISTEN` sets its address.
 
@@ -142,16 +146,18 @@ Citron also runs on the 16 GB Radeon RX 9060 XT. The model and a 256K-token cont
 
 ```
 context offload: the first 32768 of 262144 tokens in device memory and more as a conversation grows, the rest (2.324 GiB) in system memory
-expert offload: 2590 experts (3.375 GiB) in system memory, 4.1% of profiled routing
+expert offload: 2590 experts (3.375 GiB) in system memory, 4.1% of profiled routing, following each conversation
 ```
 
 The attention cache of the context goes first, because the part of it that no conversation has reached yet costs nothing in system memory. The cache of the first 32,768 tokens starts on the board. When a conversation grows past that, Citron exchanges the memory behind the next 16,384 tokens of cache with that of the least-used experts still on the board, so the tokens in use always have their cache there, and three shorter prompts in a row return the memory to the experts. Nothing is allocated for an exchange and results do not depend on where a page lives. On the 9060 XT with a 262,144-token context, the MTP drafter and the image encoder on the board, this left 2,590 experts in system memory where 4,434 were before, and eight requests decoded 9% to 27% faster with the same seeded output.
+
+The experts on the board also follow the conversation. The usage map can only say which experts a mixed corpus needs least; one conversation needs fewer of them, and other ones. So Citron counts which experts each decoded row routes to, and every 256 rows the most used experts in system memory trade places with the least used ones on the board, within their group of layers. What the model writes says most about what it writes next: a prompt counts for 64 rows however long it is, the usage map for 128, and both give way as rows are decoded. An exchange passes both sides through 4 MiB of board memory, allocates nothing else, and changes no result. On the 9060 XT with the 23 GiB UD-Q4_K_XL model, a 131,072-token context and the DFlash2 drafter, which leaves about 4,700 of the 10,240 experts in system memory, ten requests on three subjects decoded at 87 to 110 tokens per second instead of 76 to 87, with the same seeded output; the 36 rearrangements moved 5.8 GiB in 1.7 seconds. Seven requests around two 65,000-token prompts decoded at 71 to 97 tokens per second instead of 70 to 81. `CITRON_EXPERT_FOLLOWING=off` keeps every expert where the map put it.
 
 The GPU reads those experts over PCIe from pinned system memory, so keep that much RAM free. The n-gram table stays memory-mapped from disk as before. The order comes from `lib/citron/qwen4-expert-usage.bin`, which counts how often each expert was routed to over a corpus of mostly technical prose and code.
 
 Which experts move matters, because a read from system memory is far slower than one from the board, and the percentage in that line is measured on the map's own corpus. On a 9060 XT with 4,199 experts moved (a 262,144-token context, the MTP drafter and the image encoder on the board), the shipped map sent 27% of the expert reads of everyday answers to system memory. A map that `./setup.sh` made from the model's own answers and local text sent 16% of them there, on samples it had not seen, and three unrelated requests ran at 92 tokens per second instead of 77. To count over text by hand, run `diagnostics/expert-usage "$model" usage.bin 4096 FILE...` (it reads up to 4,096 tokens of each file and needs the board to itself) and point `CITRON_EXPERT_USAGE` at the result.
 
-Set `CITRON_HOST_EXPERTS` to a size in GiB to move a fixed amount, or to `off` to keep every expert on the board. A smaller `--context-size` also reduces the amount. `CITRON_RESIDENT_CONTEXT` sets the context that starts on the board in tokens, or keeps all of it there with `all`; `CITRON_RESIDENT_GROWTH=off` keeps that part from growing, and `CITRON_RESIDENT_LOG=1` reports each change.
+Set `CITRON_HOST_EXPERTS` to a size in GiB to move a fixed amount, or to `off` to keep every expert on the board. A smaller `--context-size` also reduces the amount. `CITRON_RESIDENT_CONTEXT` sets the context that starts on the board in tokens, or keeps all of it there with `all`; `CITRON_RESIDENT_GROWTH=off` keeps that part from growing, and `CITRON_RESIDENT_LOG=1` reports each change and each rearrangement of the experts.
 
 ### Command-line Mode
 

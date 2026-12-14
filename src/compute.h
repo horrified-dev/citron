@@ -20,6 +20,8 @@ int citron_device_memory(int gpu_index, uint64_t out[3], char device_error[VK_MA
 int citron_host_ranges(Compute *c, const uint64_t *ranges, uint32_t count);
 uint64_t citron_host_bytes(Compute *c);
 int citron_swap_ranges(Compute *c, const uint64_t *triples, uint32_t count);
+int citron_exchange_ranges(Compute *c, const uint64_t *triples, uint32_t count);
+int citron_exchange_ready(Compute *c);
 int citron_upload(Compute *c);
 int citron_upload_region(Compute *c, Compute *owner, uint32_t offset);
 int citron_transfer_kv(Compute *c, uint32_t offset, uint32_t scratch, uint32_t chunk, void *data, uint32_t bytes, int upload);

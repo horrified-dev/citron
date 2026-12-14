@@ -1,5 +1,6 @@
 /build/
 /exp/
+/draft/
 /models/
 /.citron-setup.json
 /run*.sh

@@ -17,7 +17,7 @@ module Citron
 
     # `resident` is the context kept on the device at first, nil when all of
     # it is. `residency` then moves more of it there as a conversation grows.
-    Plan = Struct.new(:bytes, :experts, :share, :resident, :capacity, :context_bytes, :residency)
+    Plan = Struct.new(:bytes, :experts, :share, :resident, :capacity, :context_bytes, :residency, :following)
 
     # Keeps the attention cache of the tokens in use in device memory. When a
     # conversation outgrows the resident part, pages of its cache trade places
@@ -29,7 +29,8 @@ module Citron
       # Prompts in a row that must fit a smaller part before it shrinks.
       PATIENCE = 3
       # `caches` are [byte offset, bytes per token] and `queue` the pages of
-      # the experts still on the device, least used first, as [page, pages].
+      # the experts still on the device, least used first, as [page, pages]
+      # and whatever else the plan keeps with a run.
       Entry = Struct.new(:graph, :caches, :queue, :trades)
 
       attr_reader :resident
@@ -112,6 +113,175 @@ module Citron
       end
     end
 
+    # Keeps the experts that the conversation at hand uses in device memory.
+    # The usage map says which experts a mixed corpus needs least; one
+    # conversation needs fewer, and other ones. So the routing of the rows
+    # the model decodes is counted, and every INTERVAL rows the most used
+    # experts in system memory trade places with the least used ones on the
+    # device, within their graph. As with Residency, where a page lives
+    # changes how fast the GPU reads it and never a result.
+    #
+    # What the model writes says most about what it writes next. A prompt
+    # says less: after a long document the answer is seldom more of the
+    # document, and on a recorded session the experts of 65,000 prompt tokens
+    # left more of the answer's reads in system memory than the usage map
+    # alone. So a prompt, however long, counts for PROMPT rows of decoding
+    # and the usage map for PRIOR rows, and both give way as rows are decoded.
+    class Following
+      INTERVAL = 256
+      # Bytes that a rearrangement may move in each direction for INTERVAL
+      # rows, and the most of them: a prompt batch earns more than a step.
+      BUDGET = 512 << 20
+      BUDGETS = 2
+      # An expert displaces one that is in use less than half as much,
+      BARGAIN = 2.0
+      # and only when the rows that count routed to it a few times.
+      MINIMUM = 4
+      # What remains of the decoded rows' counts after a rearrangement, and
+      # of the prompt's.
+      DECAY = 0.8
+      PROMPT_DECAY = 0.5
+      # Expert reads of a layer that a prompt and the usage map count for:
+      # 64 and 128 rows of eight experts.
+      PROMPT = 64*8
+      PRIOR = 128*8
+      # Device memory that each graph's exchanges pass through (EXCHANGE_BYTES
+      # in src/compute.c).
+      SCRATCH = 4 << 20
+      # `host` are the page runs of experts in system memory and `queue`
+      # those on the device, least used first: [page, pages, layer*experts+
+      # expert]. Residency lends pages of `queue` to the attention cache and
+      # returns them without the third element, which `index` restores: every
+      # run of the graph by its first page.
+      Entry = Struct.new(:graph, :host, :queue, :index)
+
+      attr_reader :moved, :rearrangements
+
+      def initialize(entries, prior, experts, page, ready: nil, &exchange)
+        @entries, @experts, @page = entries, experts, page
+        @exchange = exchange || ->(graph,trade) { Compute.check(Compute.exchange_ranges(graph.ctx,trade.flatten.pack('Q*'),trade.size)) }
+        # Whether a graph has the few megabytes of device memory to work through.
+        @ready = ready || (exchange ? ->(_graph) { true } : ->(graph) { Compute.exchange_ready(graph.ctx).zero? })
+        keys = entries.flat_map { |entry| entry.index.map(&:last) }
+        size = [keys.max.to_i+1, prior ? prior.size : 0].max
+        @heat, @prompt = Array.new(size, 0.0), Array.new(size, 0.0)
+        total = prior ? prior.sum : 0
+        # The map's share of each expert, as reads of its layer.
+        @prior = prior.map { |count| count*PRIOR*(size/experts).fdiv(total) } if total.positive?
+        @rows = @moved = @rearrangements = 0
+      end
+
+      # The experts that a layer routed to, for one or more decoded rows.
+      def note(layer, experts)
+        base = layer*@experts
+        experts.each { |expert| @heat[base+expert] += 1 }
+      end
+
+      # How many rows of a prompt batch a layer routed to each of its experts.
+      def count(layer, rows)
+        base = layer*@experts
+        total = 0.0
+        rows.each_with_index { |n,expert| total += (@prompt[base+expert] += n) }
+        @prompted = true
+        return unless total > PROMPT
+        scale = PROMPT/total
+        rows.size.times { |expert| @prompt[base+expert] *= scale }
+      end
+
+      # Call it with the rows of each step, after their routing was noted.
+      # The batches of a prompt wait for its end (`settle: false`): each one
+      # reads nearly every expert wherever it lives, so rearranging between
+      # them gains nothing.
+      def step(rows, settle: true)
+        @rows += rows
+        self.settle if settle && @rows >= INTERVAL
+      end
+
+      def settle
+        rows, @rows = @rows, 0
+        return if @entries.empty?
+        unless @prepared
+          @prepared = true
+          unless @entries.all? { |entry| @ready.call(entry.graph) }
+            warn 'expert following: off, the device has no memory left to work through'
+            @entries = []
+            return
+          end
+        end
+        seen = @heat.zip(@prompt).map { |decoded,read| decoded+read }
+        score = @prior ? seen.zip(@prior).map { |count,share| count+share } : seen
+        budget = [BUDGET*[rows.fdiv(INTERVAL),BUDGETS].min/@page/@entries.size, 1].max.to_i
+        started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+        pages = @entries.sum { |entry| rearrange(entry, score, seen, budget) }
+        # A prompt's batches stand until rows are decoded after them.
+        unless @prompted
+          @heat.map! { |count| count*DECAY }
+          @prompt.map! { |count| count*PROMPT_DECAY }
+        end
+        @prompted = false
+        return if pages.zero?
+        @moved += pages
+        @rearrangements += 1
+        return unless ENV['CITRON_RESIDENT_LOG']
+        warn 'expert following: %.1f MiB traded places in %.0f ms' %
+          [pages*@page.fdiv(1 << 20), 1000*(Process.clock_gettime(Process::CLOCK_MONOTONIC)-started)]
+      end
+
+      private
+
+      def key(entry, run)
+        run[2] ||= begin
+          i = entry.index.bsearch_index { |first,_,_| first > run[0] } || entry.index.size
+          entry.index.fetch(i-1).last
+        end
+      end
+
+      # Pair the most used runs in system memory with the least used on the
+      # device, page for page, while the trade is a bargain. `seen` are the
+      # reads of this conversation and `score` adds the usage map, which
+      # orders the experts that the conversation has not reached. Returns
+      # the pages that moved to the device.
+      def rearrange(entry, score, seen, budget)
+        hot, rest = entry.host.partition { |run| seen[key(entry,run)] >= MINIMUM }
+        return 0 if hot.empty?
+        hot.sort_by! { |run| -score[run[2]] }
+        coldest = entry.queue.min_by { |run| score[key(entry,run)] }
+        return 0 unless coldest && score[hot.first[2]] > BARGAIN*score[coldest[2]]
+        cold = entry.queue.sort_by { |run| score[run[2]] }
+        trade, arrived, left = [], [], []
+        moved = h = c = 0
+        while h < hot.size && c < cold.size && moved < budget
+          up, down = hot[h], cold[c]
+          break unless score[up[2]] > BARGAIN*score[down[2]]
+          n = [up[1], down[1], budget-moved].min
+          trade << [down[0]*@page, up[0]*@page, n*@page]
+          arrived << [up[0],n,up[2]]
+          left << [down[0],n,down[2]]
+          moved += n
+          n == up[1] ? h += 1 : hot[h] = [up[0]+n,up[1]-n,up[2]]
+          n == down[1] ? c += 1 : cold[c] = [down[0]+n,down[1]-n,down[2]]
+        end
+        return 0 if trade.empty?
+        @exchange.call(entry.graph, trade)
+        entry.host = joined(rest+hot.drop(h)+left)
+        # Residency takes from the front, so the least used stay there.
+        entry.queue.replace(joined(cold.drop(c)+arrived).sort_by { |run| score[run[2]] })
+        moved
+      end
+
+      # Runs of one expert that touch become one again.
+      def joined(runs)
+        runs.sort_by(&:first).each_with_object([]) do |run,list|
+          last = list.last
+          if last && last[2] == run[2] && last[0]+last[1] == run[0]
+            list[-1] = [last[0],last[1]+run[1],last[2]]
+          else
+            list << run
+          end
+        end
+      end
+    end
+
     # How often each layer routed to each expert on a mixed corpus, written
     # by diagnostics/expert-usage. Layers are consecutive rows.
     def self.usage(layers, experts, path = ENV['CITRON_EXPERT_USAGE'] || USAGE)
@@ -139,7 +309,9 @@ module Citron
     def self.plan(graphs, gpu_index: nil, extra: 0)
       local, host, page = Compute.device_memory(gpu_index)
       need = required(graphs, extra, local)
-      assign(graphs, need, host, page) if need.positive?
+      return unless need.positive?
+      need += Following::SCRATCH*graphs.size unless ENV['CITRON_EXPERT_FOLLOWING'] == 'off'
+      assign(graphs, need, host, page)
     end
 
     # The context that is on the device from the start when memory is short.
@@ -208,23 +380,33 @@ module Citron
         graph.host_ranges = merge(list)
         graph.host_ranges.sum { |range| whole.call(*range) }
       end
-      return Plan.new(bytes, chosen, share, nil, capacity, 0) unless tokens.positive?
+      # The whole pages of each expert, by graph: those in system memory, and
+      # those on the device in order of increasing use.
+      hosts, queues = Array.new(2) { Hash.new { |hash,graph| hash[graph] = [] }.compare_by_identity }
+      order.each_with_index do |key,i|
+        slices.fetch(key).each do |graph,offset,length|
+          first, last = (offset+page-1)/page, (offset+length)/page
+          (i < chosen ? hosts : queues)[graph] << [first,last-first,key[0]*experts+key[1]] if last > first
+        end
+      end
+      if chosen.positive? && ENV['CITRON_EXPERT_FOLLOWING'] != 'off'
+        # CITRON_EXPERT_FOLLOWING=off keeps every expert where the map put it.
+        entries = hosts.keys.select { |graph| graph.respond_to?(:report_routing=) }.map do |graph|
+          graph.report_routing = true
+          Following::Entry.new(graph, hosts[graph], queues[graph], (hosts[graph]+queues[graph]).sort)
+        end
+        following = Following.new(entries, counts, experts, page) unless entries.empty?
+      end
+      return Plan.new(bytes, chosen, share, nil, capacity, 0, nil, following) unless tokens.positive?
       if ENV['CITRON_RESIDENT_GROWTH'] != 'off'
         # The experts that stay on the device give way to a growing context,
         # each within its own graph.
-        queues = Hash.new { |hash,graph| hash[graph] = [] }
-        order.drop(chosen).each do |key|
-          slices.fetch(key).each do |graph,offset,length|
-            first, last = (offset+page-1)/page, (offset+length)/page
-            queues[graph] << [first,last-first] if last > first
-          end
-        end
         entries = caches.group_by(&:first).map do |graph,list|
           Residency::Entry.new(graph, list.map { |_,offset,stride,| [offset,stride] }, queues[graph], [])
         end
         residency = Residency.new(entries, capacity-tokens, capacity, page)
       end
-      Plan.new(bytes-context_bytes, chosen, share, capacity-tokens, capacity, context_bytes, residency)
+      Plan.new(bytes-context_bytes, chosen, share, capacity-tokens, capacity, context_bytes, residency, following)
     end
 
     def self.merge(ranges)
@@ -244,8 +426,9 @@ module Citron
           [plan.resident, plan.capacity, plan.residency ? ' and more as a conversation grows' : '', plan.context_bytes/1024.0**3]
       end
       return if plan.experts.zero?
-      warn 'expert offload: %d experts (%.3f GiB) in system memory%s' %
-        [plan.experts, plan.bytes/1024.0**3, plan.share ? ', %.1f%% of profiled routing' % (100*plan.share) : ', no usage profile']
+      warn 'expert offload: %d experts (%.3f GiB) in system memory%s%s' %
+        [plan.experts, plan.bytes/1024.0**3, plan.share ? ', %.1f%% of profiled routing' % (100*plan.share) : ', no usage profile',
+         plan.following ? ', following each conversation' : '']
     end
   end
 end

@@ -288,6 +288,8 @@ void order_experts() {
         uint offset=0;
         for(uint i=0;i<256;i++) {
             uint count=sort_id[i]; sort_id[i]=offset; offset+=(count+p.d-1)/p.d*p.d;
+            // A graph that reports its routing reads how many jobs each expert had.
+            if(p.f!=0u) w[p.f+i]=count;
         }
     }
     barrier();
@@ -309,6 +311,7 @@ void segment_experts() {
         for(uint id=0;id<256;id++) {
             uint count=sort_id[id];
             sort_id[id]=offset;
+            if(p.f!=0u) w[p.f+id]=count;
             for(uint j=0;j<count;j+=p.d)
                 w[p.b+tile++]=(offset+j)|(min(count-j,p.d)<<24);
             offset+=count;

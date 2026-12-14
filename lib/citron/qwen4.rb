@@ -706,6 +706,8 @@ module Citron
         if args[13].zero? || @previous_order != order
           sort = segmented ? [38,args[10],@expert_order,jobs,64,segments] :
                              [37,args[10],@expert_order,jobs,@expert_tile,@ordered_jobs]
+          # A graph that reports its routing has the sort leave its counts.
+          sort << @usage_sorted.fetch(args[10],0) if @usage_sorted
           @prompt_dispatches << [0,sort.pack('L*').ljust(64,"\0"),1,1]
           @previous_order = order
         end
@@ -956,6 +958,8 @@ module Citron
       row_unit(first_op, last_op, tails: true) do |_stride, rows|
         @ffn_scratch ||= [257,8,8,10*@emb/32,9*16*10].map { |words| reserve(8*words) }
         logits,ids,routing,input_q,hidden_q = @ffn_scratch
+        # A graph that reports its routing keeps the expert IDs of each layer.
+        ids = routing_ids(layer) if @usage_ids
         route = [input,router,shared_router,logits,input_q,@emb]
         gates = [input_q,hidden_q,ids,gate.first,up.first,expert_stride(gate[1]),expert_stride(up[1]),sg.first,su.first,@emb,@table_offset,logits,routing]
         out = [hidden_q,ids,routing,logits+256,down.first,expert_stride(down[1]),sd.first,512,@table_offset,residual,injection,output,@emb,injection_stride]
@@ -1104,6 +1108,7 @@ module Citron
     def experts(x)
       used = meta('expert_used_count')
       ids, routing = alloc(used), alloc(used)
+      @usage_sorted[ids] = routing_counts(@layer) if @usage_sorted
       logits = router_projection('ffn_gate_inp', x)
       record(0, 1, 8, logits, ids, routing, meta('expert_count'), used)
       hidden = expert_projection('ffn_gate_exps', x, ids, used, up: 'ffn_up_exps')
@@ -1130,10 +1135,11 @@ module Citron
     def initialize(model)
       @embedding = model.tensors.fetch('token_embd.weight')
       @copies = model.metadata.fetch('qwen4exp.hyper_connection.count')
-      shard_path = model.path.sub(/-00001-of-00002\.gguf\z/, '-00002-of-00002.gguf')
+      # The table is the model's second shard, unless CITRON_TABLE names
+      # another file that holds one: any quantization reads the Q8_0 table.
+      shard_path = ENV['CITRON_TABLE'] || model.path.sub(/-00001-of-00002\.gguf\z/, '-00002-of-00002.gguf')
       shard = GGUF.new(shard_path)
-      raise 'expected second Qwen4 shard' unless shard.metadata['split.no'] == 1
-      @table = shard.tensors.fetch('per_layer_token_embd.weight')
+      @table = shard.tensors['per_layer_token_embd.weight'] or raise "no n-gram table in #{shard_path}"
       @multipliers, @offsets, @sizes, @per_gram, @eos = %w[layer_multipliers head_offsets head_vocab_sizes heads_per_ngram eos_token_id].map { |k| model.metadata.fetch("qwen4exp.ple.#{k}") }
       depth = @multipliers.size-1
       raise 'invalid PLE hash geometry' unless depth.positive? && @per_gram.positive? &&

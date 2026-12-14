@@ -13,14 +13,39 @@ module Citron
     TAIL_WIDTH = 32
     STATE_OPERANDS = {1=>3,28=>5,29=>2}.freeze
     attr_reader :raw_logits, :vocab_size, :tap
+    # Set it before the graph runs to have decode and verification steps
+    # return the experts that each layer routed to (ExpertOffload::Following).
+    attr_accessor :report_routing
 
     def initialize(*args, taps: [], device_features: false, **kwargs)
+      @usage_ids, @usage_sorted, @usage_layers = {}, {}, args[1].to_a
       @prefix_states = {}
       @recurrent_commits = []
       @device_features = device_features
       @tap_layers = taps
       super(*args, **kwargs)
       @copies = @zero.map { |src,words| [src,reserve(words),words] }
+    end
+
+    # The eight experts of up to eight rows, for each layer. One block holds
+    # the layers of the graph, so that a step returns them in one transfer.
+    def routing_ids(layer)
+      @usage_block ||= reserve(64*@usage_layers.size)
+      @usage_ids[layer] ||= @usage_block+64*@usage_layers.index(layer)
+    end
+
+    # How many rows of a prompt batch routed to each expert of a layer, which
+    # the batch's ordering of its expert jobs leaves here.
+    def routing_counts(layer)
+      @usage_counts ||= reserve(256*@usage_layers.size)
+      @usage_counts+256*@usage_layers.index(layer)
+    end
+
+    # For each layer, the addresses of its expert IDs and of its counts.
+    def routing_layout
+      @usage_layers.each_with_index.map do |layer,i|
+        [layer, (@usage_block+64*i if @usage_block), (@usage_counts+256*i if @usage_counts)]
+      end
     end
 
     # One ideal read per active tensor element. The GGUF row size includes
@@ -122,10 +147,19 @@ module Citron
       ranges = []
       ranges << [@tap,@emb*@batch] if @tap && !@device_features
       ranges << [@raw_logits,@vocab_size] if @raw_logits
+      if @report_routing
+        ranges << [@usage_block,64*@usage_layers.size] if @usage_block
+        ranges << [@usage_counts,256*@usage_layers.size] if @usage_counts
+      end
       ranges
     end
 
     def record_aux_outputs(ctx,width)
+      if @report_routing
+        # Decode and verification rows return IDs; a prompt batch, counts.
+        Compute.output(ctx,@usage_block*4,256*@usage_layers.size) if @usage_block && width <= 8
+        Compute.output(ctx,@usage_counts*4,1024*@usage_layers.size) if @usage_counts && width > 8
+      end
       if @tap_source
         rows = [width,2048].min
         Compute.link(ctx,ctx,@tap*4,(@tap_source+(width-rows)*@emb)*4,rows*@emb*4)
@@ -266,7 +300,7 @@ module Citron
       # The drafter loads after the target and shares its device.
       offload = ExpertOffload.plan(groups, gpu_index: gpu_index, extra: companion_bytes)
       ExpertOffload.report(offload)
-      residency = offload&.residency
+      residency, following = offload&.residency, offload&.following
       embedding = Qwen4Embedding.new(model)
       lifetime&.defer { embedding.close }
       bind = lambda do |active,device|
@@ -275,11 +309,11 @@ module Citron
           block.run(resident:true,previous:[ctx,trunk.output],gpu_index:gpu_index,readback:false,lifetime:lifetime) do |block_ctx,block_arena,_|
             logits.run(resident:true,previous:[block_ctx,block.output],gpu_index:gpu_index,lifetime:lifetime) do |logits_ctx,logits_arena,_|
               drafter = [[block,block_ctx,block_arena],[logits,logits_ctx,logits_arena]]
-              work.call(new(active,embedding,capacity,candidates,device,batch,sampling,track: !!lifetime,mtp:drafter,vision:vision,residency:residency,runtime:runtime_sampling))
+              work.call(new(active,embedding,capacity,candidates,device,batch,sampling,track: !!lifetime,mtp:drafter,vision:vision,residency:residency,following:following,runtime:runtime_sampling))
             end
           end
         elsif active.size == groups.size
-          work.call(new(active,embedding,capacity,candidates,device,batch,sampling,track: !!lifetime,vision:vision,residency:residency,runtime:runtime_sampling))
+          work.call(new(active,embedding,capacity,candidates,device,batch,sampling,track: !!lifetime,vision:vision,residency:residency,following:following,runtime:runtime_sampling))
         else
           g = groups.fetch(active.size)
           prev = [active.last[1],active.last[0].output] unless active.empty?
@@ -293,8 +327,15 @@ module Citron
       embedding&.close unless lifetime
     end
 
-    def initialize(active, embedding, capacity, candidates, device, batch, sampling=nil, track: false, mtp: nil, vision: nil, residency: nil, runtime: false)
+    def initialize(active, embedding, capacity, candidates, device, batch, sampling=nil, track: false, mtp: nil, vision: nil, residency: nil, following: nil, runtime: false)
       @residency = residency
+      # Where each layer leaves the experts it routed to: [layer, arena, byte offset].
+      @following = following
+      @routing = active.flat_map do |graph,_,arena|
+        graph.report_routing ? graph.routing_layout.map { |layer,ids,counts| [layer,arena,ids && ids*4,counts && counts*4] } : []
+      end if following
+      # The widths that read a prompt in batches, each of which orders its jobs.
+      @counted_modes = ([[batch,1]] + active.first.first.tail_modes).select { |width,_| width > 8 }.map(&:last)
       # The candidates a row returns, of those the head computes.
       @top = candidates
       @active, @embedding, @capacity, @candidates, @device = active, embedding, capacity, candidates, device
@@ -397,6 +438,8 @@ module Citron
           offset += width
         end
       end
+      # The experts follow the prompt once it has been read.
+      @following&.step(0)
     end
 
     def accumulate_prefill_times(sums)
@@ -542,6 +585,13 @@ module Citron
         Compute.check(Compute.run_chain(@mtp_chain,1,mode))
       end
       @pending_prompt_features = mode == 1 && @batch > Qwen4VerifierGraph::TAIL_WIDTH
+      if @following && Qwen4VerifierGraph::WIDTH_MODES[ids.size] == mode
+        @routing.each { |layer,arena,offset,_| @following.note(layer,arena[offset,ids.size*32].unpack('L<*')) if offset }
+        @following.step(ids.size)
+      elsif @following && @counted_modes.include?(mode)
+        @routing.each { |layer,arena,_,offset| @following.count(layer,arena[offset,1024].unpack('L<*')) if offset }
+        @following.step(ids.size, settle: false)
+      end
       @tokens&.concat(slots) unless @pending
       @position += ids.size
       return unless head

@@ -1,3 +1,4 @@
+require 'digest'
 require 'fileutils'
 require 'json'
 require 'net/http'
@@ -27,26 +28,48 @@ module Citron
     LISTEN = '0.0.0.0:9931'
     # Tokens read for the expert map, at about 80 a second.
     MAP_TOKENS = 8_000
+    # Ready-made drafter files for Qwen4-35B-A3B, which page four keeps in
+    # draft/: the model's current MTP block in two sizes and the DFlash2
+    # drafter, as [name, bytes, SHA-256].
+    DRAFT_REPO = 'https://huggingface.co/pinkpink96/Qwen4-35B-A3B-MTP-DFlash2-GGUF'
+    DRAFTS = [
+      ['mtp-Qwen4-35B-A3B-Q4_K.gguf', 1_207_308_032, '10363923316e9f9735a982f4c586e6c81d069c8e5cd94b484a1915a4e1e4cc4b'],
+      ['Qwen4-35B-A3B-DFlash2-Q8_0.gguf', 550_808_832, '7edcdaf1c20aa629e2638fbde50310db5f560aa3dabb863cddf47e7bd185ef18'],
+      ['mtp-Qwen4-35B-A3B-Q8_0.gguf', 2_005_577_472, '0a1ed0007c21dcf67b75857e9c8564ff138236ce5b5e4460706c4350cf1e7422']
+    ].freeze
+    # What a download may raise when the network or the server fails.
+    NETWORK = [SocketError, SystemCallError, IOError, Timeout::Error, OpenSSL::SSL::SSLError, Net::ProtocolError].freeze
 
     Failure = Class.new(StandardError)
     Quit = Class.new(StandardError)
 
-    Model = Struct.new(:path, :name, :bytes, :context, :table, :own_table, :mtp, :layers, :experts, keyword_init: true) do
-      def link = File.join(ROOT, 'models', "#{name}-00001-of-00002.gguf")
+    # An n-gram table that a model can read: its own second shard, or a Q8_0
+    # table from the same folder.
+    Table = Struct.new(:path, :type, :bytes, :own, keyword_init: true) do
+      def label = own ? "the model's own" : File.basename(path).sub(/#{Regexp.escape(SECOND)}\z/, ' (second shard)')
+    end
 
-      # Citron looks for the n-gram table beside the model, under the
-      # model's name, so a borrowed table is reached through links.
-      def launch = own_table ? path : link
+    # `table` is the n-gram table that Citron reads and `shard` the second
+    # shard that llama.cpp, which reads the vocabulary, insists on finding
+    # beside the model under the model's name. A model that has none
+    # borrows a neighbour's and is reached through links.
+    Model = Struct.new(:path, :name, :bytes, :context, :table, :shard, :tables, :mtp, :layers, :experts, keyword_init: true) do
+      def link = File.join(ROOT, 'models', "#{name}-00001-of-00002.gguf")
+      def linked? = shard != path.sub(FIRST, SECOND)
+      def launch = linked? ? link : path
+      # Whether Citron is told where the table is (CITRON_TABLE).
+      def separate_table? = table != shard
+      def environment = separate_table? ? {'CITRON_TABLE' => table} : {}
     end
     Drafter = Struct.new(:kind, :path, :label)
     Offload = Struct.new(:experts, :gib, :share)
     Result = Struct.new(:drafter, :speed, :runs, :offload, :error)
     Config = Struct.new(:model, :context, :vision, :projector, :drafter, :usage, :results, :offload, :speed, keyword_init: true)
 
-    # The server loads the model again whenever a request changes the
-    # candidate count or a penalty, which takes longer than the timing
-    # itself. So every request of a trial leaves the sampling settings alone,
-    # as an ordinary client does: the model thinks, then answers.
+    # Every request of a trial leaves the sampling settings alone, as an
+    # ordinary client does: the model thinks, then answers. Servers before
+    # the output stage took its settings from each request also loaded the
+    # model again when one changed, which took longer than the timing itself.
     WARMUP = {messages: [{role: 'user', content: 'Say hi.'}], max_tokens: 8}.freeze
     # One pass takes about ten seconds: code, an explanation and plain chat,
     # because the drafters differ most between those.
@@ -115,34 +138,52 @@ module Citron
       meta = gguf.metadata
       return unless meta['general.architecture'] == 'qwen4exp' && path.match?(FIRST)
       blocks, extra = meta.fetch('qwen4exp.block_count'), meta.fetch('qwen4exp.nextn_predict_layers')
-      table, own = table_for(path)
+      tables = tables_for(path)
       Model.new(path: path, name: File.basename(path).sub(FIRST, ''), bytes: File.size(path),
-                context: meta.fetch('qwen4exp.context_length'), table: table, own_table: own,
+                context: meta.fetch('qwen4exp.context_length'), table: tables.first&.path, shard: shard_for(path), tables: tables,
                 mtp: extra == 1 && gguf.tensors.key?("blk.#{blocks-1}.nextn.eh_proj.weight"),
                 layers: blocks-extra, experts: meta.fetch('qwen4exp.expert_count'))
     rescue StandardError
       nil
     end
 
-    # The second shard holds the n-gram table. Every quantization of the
-    # model can read the Q8_0 table, so a model without a second shard
-    # borrows one from a neighbour.
-    def table_for(path)
+    # A model's second shard, or the first one in its folder: llama.cpp
+    # accepts any that is numbered as a second shard.
+    def shard_for(path)
       own = path.sub(FIRST, SECOND)
-      return [own, true] if File.file?(own)
-      shared = Dir.glob(File.join(File.dirname(path), "*#{SECOND}")).sort.find do |file|
+      return own if File.file?(own)
+      Dir.glob(File.join(File.dirname(path), "*#{SECOND}")).sort.find do |file|
         shard = GGUF.new(file)
-        shard.metadata['split.no'] == 1 && shard.tensors['per_layer_token_embd.weight']&.type == 'Q8_0'
+        shard.metadata['split.no'] == 1 && shard.tensors.key?('per_layer_token_embd.weight')
       rescue StandardError
         false
       end
-      [shared, false]
+    end
+
+    # The second shard holds the n-gram table, and comes first. Every
+    # quantization of the model can also read the Q8_0 table, so a model
+    # without a second shard borrows one, and one with a smaller table may
+    # use it: a file of its own with "engram" in its name, or the second
+    # shard of a neighbour. Copies of one table are listed once.
+    def tables_for(path)
+      own = path.sub(FIRST, SECOND)
+      dir = File.dirname(path)
+      files = [own] + Dir.glob(File.join(dir, '*engram*')).sort + Dir.glob(File.join(dir, "*#{SECOND}")).sort
+      shapes = {}
+      files.uniq.select { |file| File.file?(file) }.filter_map do |file|
+        tensor = GGUF.new(file).tensors['per_layer_token_embd.weight']
+        next unless tensor && (file == own || tensor.type == 'Q8_0')
+        shapes[file] = [tensor.type, tensor.dims]
+        Table.new(path: file, type: tensor.type, bytes: File.size(file), own: file == own)
+      rescue StandardError
+        nil
+      end.uniq { |table| shapes[table.path] }
     end
 
     def link(model)
-      return if model.own_table
+      return unless model.linked?
       FileUtils.mkdir_p(File.dirname(model.link))
-      [[model.path, model.link], [model.table, model.link.sub(FIRST, SECOND)]].each do |source, target|
+      [[model.path, model.link], [model.shard, model.link.sub(FIRST, SECOND)]].each do |source, target|
         next if File.exist?(target) && File.realpath(target) == File.realpath(source)
         File.unlink(target) if File.symlink?(target)
         raise Failure, "#{target} is in the way" if File.exist?(target)
@@ -163,11 +204,63 @@ module Citron
       found.select { |path| File.file?(path) }.map { |path| File.realpath(path) }.uniq.sort_by.with_index { |path, i| [rank.(path), i] }
     end
 
+    # The drafter files that a folder lacks, or holds only in part.
+    def missing_drafts(dir)
+      DRAFTS.reject { |name, bytes, _| File.size?(File.join(dir, name)) == bytes }
+    end
+
+    # Download url to path and check its size and SHA-256. An unfinished
+    # download stays beside it as .part, and the next call continues it.
+    # Yields the bytes on disk as they grow.
+    def fetch(url, path, bytes:, sha256:)
+      part = "#{path}.part"
+      File.delete(part) if File.size?(part).to_i > bytes
+      uri = URI(url)
+      redirects = failures = 0
+      until File.size?(part) == bytes
+        begin
+          answer = Net::HTTP.start(uri.host, uri.port, use_ssl: uri.scheme == 'https', open_timeout: 20, read_timeout: 60) do |http|
+            have = File.size?(part).to_i
+            request = Net::HTTP::Get.new(uri, 'User-Agent' => 'citron-setup')
+            request['Range'] = "bytes=#{have}-" if have.positive?
+            http.request(request) do |response|
+              next unless response.is_a?(Net::HTTPSuccess)
+              have = 0 unless response.is_a?(Net::HTTPPartialContent)
+              File.open(part, have.zero? ? 'wb' : 'ab') do |file|
+                response.read_body do |chunk|
+                  file.write(chunk)
+                  yield have += chunk.bytesize if block_given?
+                end
+              end
+            end
+          end
+        rescue *NETWORK => e
+          raise Failure, e.message if (failures += 1) > 3
+          sleep failures
+          next
+        end
+        case answer
+        when Net::HTTPRedirection
+          raise Failure, 'too many redirections' if (redirects += 1) > 5
+          uri = URI.join(uri, answer['location'])
+        when Net::HTTPSuccess then break
+        else raise Failure, "the server answered #{answer.code} #{answer.message}"
+        end
+      end
+      unless File.size?(part) == bytes && Digest::SHA256.file(part).hexdigest == sha256
+        File.delete(part) if File.exist?(part)
+        raise Failure, 'what arrived does not match the size and checksum of the file'
+      end
+      File.rename(part, path)
+    end
+
     # The drafters to time: every usable drafter file in the folders, the
     # model's own MTP block when no newer export of it is there, and none.
+    # A file that is in two folders counts once, from the earlier folder.
     def drafters(model, dirs)
       files = dirs.flat_map { |dir| Dir.glob(File.join(dir, '*.gguf')).sort }.select { |file| File.file?(file) }
-      found = files.map { |file| File.realpath(file) }.uniq.filter_map { |file| drafter(file) }
+      files = files.map { |file| File.realpath(file) }.uniq.uniq { |file| [File.basename(file), File.size(file)] }
+      found = files.filter_map { |file| drafter(file) }
       found << Drafter.new(:mtp, model.launch, 'MTP block built into the model') if model.mtp && found.none? { |d| d.kind == :mtp }
       found + [Drafter.new(:none, nil, 'no drafter')]
     end
@@ -336,7 +429,8 @@ module Citron
     # Start this configuration, time the three requests, and stop it again.
     def trial(config, usage: nil)
       Dir.mktmpdir('citron-setup') do |dir|
-        server = Trial.new(command(config, "127.0.0.1:#{free_port}"), usage ? {'CITRON_EXPERT_USAGE' => usage} : {}, File.join(dir, 'log'))
+        environment = config.model.environment.merge(usage ? {'CITRON_EXPERT_USAGE' => usage} : {})
+        server = Trial.new(command(config, "127.0.0.1:#{free_port}"), environment, File.join(dir, 'log'))
         begin
           server.start
           yield if block_given?
@@ -360,7 +454,7 @@ module Citron
     # Answers of this configuration to the everyday requests, as chat
     # transcripts in files under dir.
     def answers(config, dir)
-      server = Trial.new(command(config, "127.0.0.1:#{free_port}"), {}, File.join(dir, 'answers.log'))
+      server = Trial.new(command(config, "127.0.0.1:#{free_port}"), config.model.environment, File.join(dir, 'answers.log'))
       server.start
       server.chat(WARMUP.merge(reasoning_effort: 'off'))
       EVERYDAY.each_with_index.map do |(request, think), i|
@@ -483,7 +577,7 @@ module Citron
       names = samples.map { |sample| File.basename(sample) }
       seen = Array.new(model.layers*model.experts, 0)
       log = +''
-      Open3.popen2e(*command, chdir: ROOT) do |stdin, out, thread|
+      Open3.popen2e(model.environment, *command, chdir: ROOT) do |stdin, out, thread|
         stdin.close
         Trial::LIVE << (child = Struct.new(:pid) { def stop = (Process.kill('TERM', pid) rescue nil) }.new(thread.pid))
         out.each_line do |line|
@@ -541,7 +635,11 @@ module Citron
               '# network without a password; LISTEN=127.0.0.1:9931 keeps it to this machine.',
               '# Further arguments go to bin/citron, for example --reasoning off.',
               'cd "$(dirname "$0")" || exit 1', '', "MODEL=#{shell(model.path)}"]
-      unless model.own_table
+      if model.linked?
+        out << "SHARD=#{shell(model.shard)}"
+        files << '"$SHARD"'
+      end
+      if model.separate_table?
         out << "TABLE=#{shell(model.table)}"
         files << '"$TABLE"'
       end
@@ -558,10 +656,13 @@ module Citron
       out << "USAGE=#{shell(config.usage)}" if config.usage
       out += ['', "for file in #{files.join(' ')}; do", '    [ -f "$file" ] || { echo "missing $file" >&2; exit 1; }', 'done']
       launch = '"$MODEL"'
-      unless model.own_table
+      if model.linked?
         launch = shell(model.link)
-        out += ['', "# Citron finds the n-gram table beside the model, under the model's name.", 'mkdir -p models',
-                "ln -sfn \"$MODEL\" #{launch}", "ln -sfn \"$TABLE\" #{shell(model.link.sub(FIRST, SECOND))}"]
+        out += ['', "# The second shard must be beside the model, under the model's name.", 'mkdir -p models',
+                "ln -sfn \"$MODEL\" #{launch}", "ln -sfn \"$SHARD\" #{shell(model.link.sub(FIRST, SECOND))}"]
+      end
+      if model.separate_table?
+        out += ['', '# The n-gram table to read in place of the second shard.', 'export CITRON_TABLE="${CITRON_TABLE:-$TABLE}"']
       end
       if config.usage
         out += ['', '# Which experts stay in system memory (see README, "Boards with Less Memory").',
@@ -597,6 +698,13 @@ module Citron
       def progress(text)
         @out.print text
         @out.flush
+      end
+
+      # A line that a terminal rewrites in place; elsewhere only the last
+      # state of it is printed.
+      def status(text, last: false)
+        progress("\r\e[K#{text}") if @fancy
+        say(@fancy ? '' : text) if last
       end
 
       def ask(prompt, default = nil)
@@ -672,8 +780,8 @@ module Citron
           say 'No model was found in models/ yet.' if found.empty?
           say
           options = found.map do |model|
-            note = if !model.table then ' — no n-gram table (second shard) found, cannot run'
-                   elsif !model.own_table then " — with the n-gram table of #{File.basename(model.table).sub(SECOND, '')}"
+            note = if !model.table || !model.shard then ' — no second shard found in its folder, cannot run'
+                   elsif model.linked? then " — with the second shard of #{File.basename(model.shard).sub(SECOND, '')}"
                    else ''
                    end
             format('%-34s %5.1f GiB%s', model.name, model.bytes.fdiv(1 << 30), note)
@@ -687,16 +795,28 @@ module Citron
             next
           end
           picked = found[choice]
-          unless picked.table
-            say "  #{picked.name} needs its second shard (#{File.basename(picked.path).sub(FIRST, SECOND)}) in the same folder."
+          unless picked.table && picked.shard
+            say "  #{picked.name} needs a second shard (such as #{File.basename(picked.path).sub(FIRST, SECOND)}) in the same folder."
             @screen.pause
             next
           end
+          table(picked) if picked.tables.size > 1
           Setup.link(picked)
           @config.model = picked
-          Setup.remember('model' => picked.path, 'model_dirs' => @extra)
+          Setup.remember('model' => picked.path, 'table' => picked.table, 'model_dirs' => @extra)
           return :next
         end
+      end
+
+      def table(model)
+        say
+        say 'Which n-gram table should it read? Every quantization of the model can read the Q8_0'
+        say 'table, which is the most exact one. A smaller table takes less disk and less of the'
+        say "memory that caches it."
+        say
+        options = model.tables.map { |table| format('%-52s %-6s %5.1f GiB', table.label, table.type, table.bytes.fdiv(1 << 30)) }
+        default = model.tables.index { |table| table.path == @settings['table'] } || 0
+        model.table = model.tables[@screen.choose('Table', options, default: default+1)].path
       end
 
       def context
@@ -794,14 +914,44 @@ module Citron
         true
       end
 
+      # The drafter files live in draft/. Those that are not there yet come
+      # from the Hub; one that does not arrive is left out of the timing.
+      def download(dir)
+        FileUtils.mkdir_p(dir)
+        missing = Setup.missing_drafts(dir)
+        return if missing.empty?
+        say "Downloading #{missing.size} drafter file#{'s' unless missing.size == 1} (#{Setup.gib(missing.sum { |_, bytes, _| bytes })}) into draft/ from"
+        say "#{DRAFT_REPO}. A download that stops goes on from there next time."
+        say
+        missing.each do |name, bytes, sha256|
+          label = format('  %-34s %8s  ', name, Setup.gib(bytes))
+          path = File.join(dir, name)
+          before = File.size?("#{path}.part").to_i
+          start = shown = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+          @screen.status("#{label}connecting")
+          Setup.fetch("#{DRAFT_REPO}/resolve/main/#{name}", path, bytes: bytes, sha256: sha256) do |have|
+            now = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+            next if now-shown < 0.25
+            shown = now
+            @screen.status(format('%s%3d%%  %5.1f MiB/s', label, 100*have/bytes, [have-before, 0].max.fdiv(1 << 20)/(now-start)))
+          end
+          @screen.status("#{label}done", last: true)
+        rescue Failure => e
+          @screen.status("#{label}not downloaded: #{e.message}", last: true)
+        end
+        say
+      end
+
       def calibrate
         @screen.page(4, 'Drafter calibration', summary)
         say 'A drafter guesses a few tokens ahead and the model checks them in one pass. Which one is'
         say 'fastest depends on the board and on the settings so far, so each is timed on the same'
         say 'three requests (code, an explanation, plain chat) with the server\'s default sampling.'
         say
-        dirs = Setup.model_dirs(@extra + [File.join(ROOT, 'exp'), File.dirname(@config.model.path)])
-        candidates = Setup.drafters(@config.model, dirs)
+        draft = File.join(@root, 'draft')
+        download(draft)
+        dirs = [draft] + Setup.model_dirs(@extra + [File.join(ROOT, 'exp'), File.dirname(@config.model.path)])
+        candidates = Setup.drafters(@config.model, dirs.uniq)
         @gpu = claim_board
         @config.results = nil
         if @gpu
