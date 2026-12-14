@@ -95,8 +95,8 @@ module Citron
     def initialize(model,layer,capacity,**options)
       super(model,[layer],capacity,checkpoints:false,device_features:true,prompt_cache_layer:layer,**options)
       width = input_width
-      # The target residual of the last row, and of each verification row.
-      @carry, @rows = reserve(width), reserve(SELECT_ROWS*width)
+      # The target residual of each verification row.
+      @rows = reserve(SELECT_ROWS*width)
       # A draft step reads and leaves its residual here. Drafts also keep
       # their own index-key ring: the live one belongs to committed rows.
       @draft_state = reserve(width)
@@ -131,11 +131,23 @@ module Citron
       record(0,(words+63)/64,4,from,@zeros,to,words)
     end
 
+    # A padded batch ends in rows that repeat its last real row. The carry
+    # is the residual of that row, which the block's input holds one row
+    # further on (op 46), not of the batch's last row.
+    def prompt_operations
+      operations = super
+      return operations if @saving_prefix || @batch < PADDED_WIDTH
+      carry = [46,@input,@carry,input_width,@position,@batch].pack('L*').ljust(64,"\0")
+      [[:direct,nil,[0,carry,(input_width+63)/64,1]]] + operations
+    end
+
     # RMS-normalize the hidden state as one vector and the token embedding,
     # then project each stream's [embedding, hidden] pair.
     def nextn_input(hidden)
       width = input_width
       @pending = state(width,rows:false)
+      # The target residual of the last row of a batch.
+      @carry = reserve(width)
       @zeros = reserve(@emb)
       @token_input = alloc(@emb)
       normalized = alloc(width)

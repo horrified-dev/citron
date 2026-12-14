@@ -18,13 +18,16 @@ void main() {
     uint lane=gl_LocalInvocationIndex%16, row=gl_WorkGroupID.x*2+gl_LocalInvocationIndex/16;
     uint head=row/128, state=p.state+row*128+lane;
     precise vec4 s0=load4(state), s1=load4(state+64);
+    // A padded batch repeats its final position. Its rows of padding get an
+    // output like any row, from the state the real rows leave, which they
+    // do not advance.
     uint valid=min(p.batch,w[p.position+p.batch-1]-w[p.position]+1);
     const uint CHUNK=4;
-    for(uint group=0;group<valid;group+=CHUNK) {
+    for(uint group=0;group<p.batch;group+=CHUNK) {
         vec4 keys0[CHUNK], keys1[CHUNK], queries0[CHUNK], queries1[CHUNK], coeff[CHUNK];
         float values[CHUNK];
         [[unroll]] for(uint i=0;i<CHUNK;i++) {
-            uint t=min(valid-1,group+i), base=p.x+t*128*(2*p.kh+p.vh);
+            uint t=min(p.batch-1,group+i), base=p.x+t*128*(2*p.kh+p.vh);
             uint q=base+(head%p.kh)*128+lane, k=q+128*p.kh;
             uint c=p.coefficients+4*(t*p.vh+head);
             keys0[i]=load4(k); keys1[i]=load4(k+64);
@@ -33,18 +36,19 @@ void main() {
             values[i]=readf(base+256*p.kh+row);
         }
         [[unroll]] for(uint i=0;i<CHUNK;i++) {
-            if(group+i>=valid) break;
+            if(group+i>=p.batch) break;
             vec4 k0=keys0[i], k1=keys1[i], c=coeff[i];
             precise vec4 d0=s0*c.z, d1=s1*c.z;
             precise vec4 pred=d0*k0*c.y;
             pred=fma(d1*k1,vec4(c.y),pred);
             float err=(values[i]-reduce(pred))*c.w;
-            s0=fma(err*k0,vec4(c.y),d0);
-            s1=fma(err*k1,vec4(c.y),d1);
-            precise vec4 proj=s0*queries0[i]*c.x;
-            proj=fma(s1*queries1[i],vec4(c.x),proj);
+            precise vec4 n0=fma(err*k0,vec4(c.y),d0);
+            precise vec4 n1=fma(err*k1,vec4(c.y),d1);
+            precise vec4 proj=n0*queries0[i]*c.x;
+            proj=fma(n1*queries1[i],vec4(c.x),proj);
             float y=reduce(proj);
             if(lane==0) w[p.result+(group+i)*128*p.vh+row]=floatBitsToUint(y);
+            if(group+i<valid) { s0=n0; s1=n1; }
         }
     }
     [[unroll]] for(uint i=0;i<4;i++) {

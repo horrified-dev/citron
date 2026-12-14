@@ -407,6 +407,16 @@ void qwen4_op() {
         return;
     }
     if(p.op==41) { cache_write_pair(); return; }
+#ifndef PROMPT
+    if(p.op==46) {
+        // The MTP block keeps the target residual of a batch's last row for
+        // the next one. Row i of its input is the residual of row i-1, so
+        // after a padded batch the last real row's is at row `valid`.
+        uint valid=min(p.e,w[p.d+p.e-1]-w[p.d]+1);
+        if(valid<p.e && idx<p.c) w[p.b+idx]=w[p.a+valid*p.c+idx];
+        return;
+    }
+#endif
     if(p.op==38) { segment_experts(); return; }
 #ifndef PROMPT
     if(p.op==39 || p.op==40) { scatter_pools(); return; }
@@ -483,8 +493,13 @@ void qwen4_op() {
         vec2 w0=unpackHalf2x16(w[p.d+2*idx]), w1=unpackHalf2x16(w[p.d+2*idx+1]);
         float cur=readf(p.c+idx);
         float conv=dot(w0,vec2(readf(hist),readf(hist+3)))+dot(w1,vec2(readf(hist+6),cur));
-        for(uint i=0;i<8;i++) w[hist+i]=w[hist+i+1];
-        put(hist+8,cur);
+#ifdef PROMPT
+        if(!padding)
+#endif
+        {
+            for(uint i=0;i<8;i++) w[hist+i]=w[hist+i+1];
+            put(hist+8,cur);
+        }
 #ifdef PROMPT
         if(p.m!=0 && token<p.n)
             for(uint i=0;i<9;i++) w[p.m+idx*9+i]=w[hist+i];

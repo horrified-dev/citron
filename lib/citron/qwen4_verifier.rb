@@ -322,7 +322,8 @@ module Citron
             end
           end
         elsif active.size == groups.size
-          work.call(new(active,embedding,capacity,candidates,device,batch,sampling,track: !!lifetime,vision:vision,residency:residency,following:following,runtime:runtime_sampling))
+          # The three-pass adapter's bridges have not met a padded batch.
+          work.call(new(active,embedding,capacity,candidates,device,batch,sampling,track: !!lifetime,vision:vision,residency:residency,following:following,runtime:runtime_sampling,padding: !looped))
         else
           g = groups.fetch(active.size)
           prev = [active.last[1],active.last[0].output] unless active.empty?
@@ -336,8 +337,10 @@ module Citron
       embedding&.close unless lifetime
     end
 
-    def initialize(active, embedding, capacity, candidates, device, batch, sampling=nil, track: false, mtp: nil, vision: nil, residency: nil, following: nil, runtime: false)
+    def initialize(active, embedding, capacity, candidates, device, batch, sampling=nil, track: false, mtp: nil, vision: nil, residency: nil, following: nil, runtime: false, padding: true)
       @residency = residency
+      # Whether the last batch of a prompt may be one that it does not fill.
+      @padding = padding
       # Where each layer leaves the experts it routed to: [layer, arena, byte offset].
       @following = following
       @routing = active.flat_map do |graph,_,arena|
@@ -440,12 +443,13 @@ module Citron
       # that they arrive from the file while the GPU works.
       upcoming = ids+ahead
       @embedding.prefetch(plain(upcoming.first(@batch)))
-      widths.each do |width,mode|
-        while offset+width <= ids.size
-          forward(ids.slice(offset,width),mode,false,ahead:(upcoming.slice(offset+width,@batch) if width == @batch))
-          yield(@position-width,width) if block_given?
-          offset += width
-        end
+      # What the full batches leave is read in few batches, the last of
+      # which need not be full: every batch costs a fixed amount.
+      padding = @padding && ENV['CITRON_PROMPT_PADDING'] != 'off'
+      Qwen4PromptGraph.read_plan(ids.size,widths,padding:padding).each do |width,mode,rows|
+        forward(ids.slice(offset,rows),mode,false,ahead:(upcoming.slice(offset+rows,@batch) if width == @batch),width:width)
+        yield(@position-rows,rows) if block_given?
+        offset += rows
       end
       # The experts follow the prompt once it has been read.
       @following&.step(0)
@@ -548,7 +552,10 @@ module Citron
       @deferred_restore = nil
     end
 
-    def forward(ids,mode,head,checkpoint:false,ahead:nil)
+    # `width` is that of the schedule when `ids` do not fill it. The rows
+    # that remain repeat the last token at its position, which the kernels
+    # take as padding: it leaves the caches and every state alone.
+    def forward(ids,mode,head,checkpoint:false,ahead:nil,width:nil)
       raise RangeError, 'input exceeds context' if @position+ids.size > @capacity
       @residency&.reach(@position+ids.size)
       # Image patches arrive as IDs above the vocabulary, which the cached
@@ -557,10 +564,22 @@ module Citron
       slots = ids
       patches = image_patches(ids)
       ids = plain(ids) unless patches.empty?
-      @embedding.write_inputs(@active,ids,patches)
+      padding = width ? width-ids.size : 0
+      fed = ids
+      if padding.positive?
+        fed = ids+[ids.last]*padding
+        history = @embedding.checkpoint
+      end
+      @embedding.write_inputs(@active,fed,patches)
+      if history
+        # The n-gram history ends at the last real token.
+        @embedding.restore(history)
+        ids.each { |id| @embedding.advance_history(id) }
+      end
       @embedding.prefetch(plain(ahead)) if ahead
-      positions = (@position...@position+ids.size).to_a.pack('L<*')
+      positions = ((@position...@position+ids.size).to_a+[@position+ids.size-1]*padding).pack('L<*')
       rope = @rope&.rows(@position,slots,@vision)
+      rope += rope.byteslice(-Qwen4::ROPE_WORDS*4..)*padding if rope
       @active.each do |g,_,arena|
         next if !head && g==@active.last.first
         arena[g.position*4,positions.bytesize] = positions
@@ -570,7 +589,7 @@ module Citron
         graph,_,arena = @mtp
         arena[graph.position*4,positions.bytesize] = positions
         arena[graph.rope*4,rope.bytesize] = rope if graph.rope
-        @embedding.write_rows(ids,arena,graph.token_input,patches)
+        @embedding.write_rows(fed,arena,graph.token_input,patches)
       end
       if @penalty_history
         if head

@@ -85,6 +85,59 @@ module Citron
     # ones: at most one of each width, then single rows.
     GENERAL_TAILS = [[1024,25],[512,20],[256,26],[128,27],[64,28],[32,14],[16,29]].freeze
 
+    # The narrowest batch that takes rows of padding. A padded batch repeats
+    # its last row at the same position. Such rows write no K/V, complete no
+    # pool of index keys and leave every recurrent state alone, but narrower
+    # schedules advance their convolutions row by row and stop at them.
+    PADDED_WIDTH = 64
+    # A padded batch keeps its last four real rows in the index-key ring.
+    PADDED_ROWS = 4
+
+    # What a batch of each width costs, in milliseconds on a 9060 XT with
+    # Q4_K_M experts partly in system memory. Only the proportions matter.
+    BATCH_COST = {1=>13, 16=>87, 32=>125, 64=>180, 128=>247, 256=>347, 512=>430, 1024=>706, 2048=>1237}.freeze
+
+    def self.batch_cost(width)
+      BATCH_COST.fetch(width) do
+        below, above = BATCH_COST.keys.select { |w| w < width }.max, BATCH_COST.keys.select { |w| w > width }.min
+        next BATCH_COST.fetch(below)*(width.to_f/below)**0.8 unless above
+        low, high = BATCH_COST.values_at(below,above)
+        low*(high.to_f/low)**(Math.log(width.to_f/below)/Math.log(above.to_f/below))
+      end
+    end
+
+    # The batches that read `tokens` rows the fastest, each as [width, mode,
+    # rows], from schedules given as [width, mode] with the full batch
+    # first. Full batches come first. The remainder costs least in few wide
+    # batches, and the widest of all is one that it does not fill: with
+    # `padding`, the last batch may hold fewer rows than its width.
+    def self.read_plan(tokens, widths, padding: true)
+      batch, mode = widths.first
+      plan = Array.new(tokens/batch) { [batch,mode,batch] }
+      rest = tokens%batch
+      cost, choice = [0.0], [nil]
+      (1..rest).each do |rows|
+        best = nil
+        widths.each do |width,mode|
+          if width <= rows
+            total, read = batch_cost(width)+cost[rows-width], width
+          elsif padding && width >= PADDED_WIDTH && rows >= PADDED_ROWS
+            total, read = batch_cost(width), rows
+          else
+            next
+          end
+          best = [total,width,mode,read] if best.nil? || total < best.first
+        end
+        raise ArgumentError, "no schedule reads #{rows} rows" unless best
+        cost[rows], choice[rows] = best.first, best.drop(1)
+      end
+      while rest.positive?
+        plan << choice[rest]
+        rest -= choice[rest].last
+      end
+      plan
+    end
+
     # For a known length, record a full-size matrix schedule for the aligned
     # part of the remainder. The final short schedule consumes real tokens
     # only.

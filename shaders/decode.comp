@@ -11,6 +11,8 @@ struct TokenParams { uint op, a, b, c, d, e, f, g, h, i, j, k, l, m, n, o; };
 layout(binding=0,std430) readonly buffer Parameters { TokenParams parameters[]; };
 layout(push_constant) uniform Schedule { uint start, serial_tokens; } schedule;
 uint token;
+// Set once a serial loop has reached the padding of a batch.
+bool padding=false;
 #ifdef STRIDED
 TokenParams p;
 void select_token() {

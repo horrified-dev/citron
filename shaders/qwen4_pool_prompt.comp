@@ -15,8 +15,11 @@ float readf(uint at){return uintBitsToFloat(w[at]);}
 
 void main() {
     uint first=w[p.position], start=gl_WorkGroupID.x*4;
+    // A padded batch repeats its final position. Its rows of padding
+    // complete no pool, and the ring keeps the keys of the last real rows.
+    uint valid=min(p.count,w[p.position+p.count-1]-first+1);
     uint end=start+3-first%4;
-    if(end>=p.count) return;
+    if(end>=valid) return;
     uint pos=w[p.position+end];
     float ss=0;
     for(uint i=lane;i<128;i+=64){
@@ -32,9 +35,9 @@ void main() {
     if(gl_WorkGroupID.x==0){
         memoryBarrierBuffer();
         barrier();
-        uint last=w[p.position+p.count-1];
+        uint last=w[p.position+valid-1];
         for(uint i=lane;i<512;i+=64) {
-            uint token=p.count-1-((last-i/128)&3);
+            uint token=valid-1-((last-i/128)&3);
             w[p.state+i]=w[p.input_key+token*128+i%128];
         }
     }

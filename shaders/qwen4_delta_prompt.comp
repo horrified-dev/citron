@@ -28,16 +28,23 @@ void main() {
 #else
     uint valid=min(p.batch,w[p.position+p.batch-1]-w[p.position]+1);
 #endif
+#if defined(VERIFY_ROWS) || defined(COMMIT)
+    uint count=valid;
+#else
+    // A prompt batch gives its rows of padding an output like any row, from
+    // the state the real rows leave, which they do not advance.
+    uint count=p.batch;
+#endif
     // Issue independent reads for eight positions before advancing the state.
     const uint CHUNK=8;
-    for(uint group=0;group<valid;group+=CHUNK) {
+    for(uint group=0;group<count;group+=CHUNK) {
         vec4 key_query[CHUNK], coeff[CHUNK];
         vec2 values[CHUNK];
 #ifdef VERIFY_ROWS
         vec2 partial[CHUNK];
 #endif
         [[unroll]] for(uint u=0;u<CHUNK;u++) {
-            uint t=min(valid-1,group+u);
+            uint t=min(count-1,group+u);
             uint base=p.x+t*128*(2*p.kh+p.vh),q=base+(head%p.kh)*128+lane,k=q+128*p.kh;
             uint c=p.coefficients+4*(t*p.vh+head);
             key_query[u]=vec4(readf(k),readf(k+64),readf(q),readf(q+64));
@@ -45,15 +52,21 @@ void main() {
             values[u]=load_pair(base+2*128*p.kh+row,1);
         }
         [[unroll]] for(uint u=0;u<CHUNK;u++) {
-            if(group+u>=valid) break;
+            if(group+u>=count) break;
             vec2 key=key_query[u].xy, query=key_query[u].zw;
             float qs=coeff[u].x, ks=coeff[u].y, decay=coeff[u].z, beta=coeff[u].w;
             precise vec2 d0=s0*decay,d1=s1*decay;
             precise vec2 pred=d0*key.x*ks;
             pred=fma(d1*key.y,vec2(ks),pred);
             vec2 err=(values[u]-sum64(pred))*beta;
+#if defined(VERIFY_ROWS) || defined(COMMIT)
             s0=fma(err*key.x,vec2(ks),d0);
             s1=fma(err*key.y,vec2(ks),d1);
+#else
+            precise vec2 n0=fma(err*key.x,vec2(ks),d0);
+            precise vec2 n1=fma(err*key.y,vec2(ks),d1);
+            if(group+u<valid) { s0=n0; s1=n1; }
+#endif
 #ifdef VERIFY_ROWS
             // The output does not feed the state: reduce all rows together
             // after the loop, with sum64's tree.
@@ -61,8 +74,8 @@ void main() {
             outval=fma(s1*query.y,vec2(qs),outval);
             partial[u]=outval;
 #elif !defined(COMMIT)
-            precise vec2 outval=s0*query.x*qs;
-            outval=fma(s1*query.y,vec2(qs),outval);
+            precise vec2 outval=n0*query.x*qs;
+            outval=fma(n1*query.y,vec2(qs),outval);
             vec2 total=sum64(outval);
             if(lane==0) {
                 uint at=p.result+(group+u)*128*p.vh+row;

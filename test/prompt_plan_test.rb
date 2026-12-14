@@ -37,6 +37,63 @@ class PromptPlanTest < Minitest::Test
     modes.each { |mode| assert_operator mode-2, :<, slots }
   end
 
+  WIDTHS = [[2048,1]]+Graph.tail_modes(2048)+[[1,0]]
+
+  # Every plan reads each row once, in batches no wider than their schedule.
+  def test_a_plan_reads_every_row_once
+    [true,false].each do |padding|
+      (0..4200).step(7) do |tokens|
+        plan = Graph.read_plan(tokens,WIDTHS,padding:padding)
+        assert_equal tokens, plan.sum(&:last)
+        plan.each { |width,mode,rows| assert_includes WIDTHS, [width,mode]; assert_operator rows, :<=, width }
+      end
+    end
+  end
+
+  # Without padding, a remainder is read in at most one batch of each width.
+  def test_an_exact_plan_fills_every_batch
+    plan = Graph.read_plan(2048*2+447,WIDTHS,padding:false)
+    assert_equal [2048,2048,256,128,32,16]+[1]*15, plan.map(&:first)
+    assert(plan.all? { |width,_,rows| rows == width })
+  end
+
+  # Only the last batch may be padded, and only one whose kernels take padding.
+  def test_only_the_last_batch_of_a_plan_is_padded
+    (1..2047).each do |tokens|
+      plan = Graph.read_plan(tokens,WIDTHS)
+      *filled, last = plan
+      assert(filled.all? { |width,_,rows| rows == width })
+      next if last[2] == last[0]
+      assert_operator last[0], :>=, Graph::PADDED_WIDTH
+      assert_operator last[2], :>=, Graph::PADDED_ROWS
+    end
+  end
+
+  def test_a_remainder_takes_one_padded_batch_when_that_is_cheapest
+    assert_equal [[512,20,447]], Graph.read_plan(447,WIDTHS)
+    assert_equal [[1024,25,747]], Graph.read_plan(747,WIDTHS)
+    assert_equal [[2048,1,1700]], Graph.read_plan(1700,WIDTHS)
+    assert_equal [[2048,1,2048],[512,20,300]], Graph.read_plan(2348,WIDTHS)
+    # A few rows are cheaper one by one than in a batch of 64.
+    assert_equal [[1,0,1]]*5, Graph.read_plan(5,WIDTHS)
+  end
+
+  # No plan costs more with padding than without.
+  def test_padding_never_costs_more
+    cost = ->(plan) { plan.sum { |width,_,_| Graph.batch_cost(width) } }
+    (1..2047).each do |tokens|
+      assert_operator cost.(Graph.read_plan(tokens,WIDTHS)), :<=, cost.(Graph.read_plan(tokens,WIDTHS,padding:false))
+    end
+  end
+
+  # Widths that were not measured cost between their neighbours.
+  def test_the_cost_of_a_batch_grows_with_its_width
+    widths = [1,2,8,16,18,32,48,64,128,384,512,1024,2048,4096,8192]
+    costs = widths.map { |width| Graph.batch_cost(width) }
+    assert_equal costs.sort, costs
+    assert_equal 430, Graph.batch_cost(512)
+  end
+
   # A known length keeps one schedule for the aligned part of its remainder.
   def test_a_known_length_records_its_own_remainder
     assert_equal [[768,20],[32,14],[18,21]], Graph.tail_modes(2048, 6962)

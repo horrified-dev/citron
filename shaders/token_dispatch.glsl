@@ -9,7 +9,19 @@ void main() {
             select_token();
 #endif
 #ifdef CHECK_PROMPT_POSITION
-            if(token>0 && w[p.o]==w[p.o-1]) break;
+            // A padded batch repeats its final position. Its rows of padding
+            // must not advance any state, and most serial operations stop
+            // at the first of them. The PLE convolution feeds every later
+            // kernel of its row, so it goes on, with its history as the
+            // last real row left it.
+            if(token>0 && w[p.o]==w[p.o-1]) {
+#ifdef QWEN4
+                if(p.op!=28) break;
+                padding=true;
+#else
+                break;
+#endif
+            }
 #endif
             execute_token();
             memoryBarrierBuffer();
