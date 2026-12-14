@@ -1159,6 +1159,18 @@ module Citron
       end
     end
 
+    # Start reading the n-gram rows that `ids` will need when they follow the
+    # tokens written so far. A prompt batch reads thousands of unrelated rows
+    # of a table that seldom fits the page cache. Asked for before the GPU
+    # runs the batch ahead of them, the reads finish in the meantime.
+    def prefetch(ids)
+      return if ids.nil? || ids.empty?
+      history = @history.pack('L*')
+      rows = "\0" * (ids.size*@heads*4)
+      Weights.ple_rows(ids.pack('L*'),ids.size,history,@history.size,@multipliers,@offsets,@sizes,@per_gram,@eos,rows)
+      @shard.prefetch(rows)
+    end
+
     # Plain embedding rows, as the MTP block reads them.
     def write_rows(ids,arena,address,patches=[])
       raise RangeError, 'invalid token ID' unless ids.all? { |id| id.between?(0,@embedding.dims.last-1) }

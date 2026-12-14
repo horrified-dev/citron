@@ -31,6 +31,9 @@ struct Compute {
     VkDeviceMemory host_memory;
     uint64_t *host_ranges, host_bytes;
     uint32_t host_range_count;
+    // The memory behind each page of a sparse arena: the page index within
+    // its allocation, with the top bit set for system memory.
+    uint32_t *backing, page;
     VkBuffer buffer;
     VkDeviceMemory memory;
     void *mapped;
@@ -77,6 +80,7 @@ void citron_free(Compute *c) {
     if (c->owns_device && c->instance) vkDestroyInstance(c->instance, NULL);
     free(c->spans);
     free(c->host_ranges);
+    free(c->backing);
     free(c);
 }
 
@@ -583,9 +587,86 @@ static int bind_sparse(Compute *c, VkMemoryRequirements req) {
     CHECK(vkQueueBindSparse(c->queue, 1, &info, VK_NULL_HANDLE));
     CHECK(vkQueueWaitIdle(c->queue));
     c->host_bytes = sizes[1];
+    c->page = (uint32_t)page;
+    c->backing = malloc((req.size/page + 1) * sizeof(*c->backing));
+    if (!c->backing) { rc = VK_ERROR_OUT_OF_HOST_MEMORY; goto fail; }
+    for (uint32_t i = 0; i < count; ++i)
+        for (VkDeviceSize p = 0; p < binds[i].size/page; ++p)
+            c->backing[binds[i].resourceOffset/page + p] = (uint32_t)host[i] << 31 | (uint32_t)(binds[i].memoryOffset/page + p);
 fail:
     free(binds);
     free(host);
+    return rc;
+}
+
+// Exchange the memory behind pairs of page ranges of a sparse arena. Each
+// triple is [a, b, bytes] in whole pages. The contents of `a` stay with it
+// and those of `b` are lost. With `a` in device memory and `b` in system
+// memory, `a` moves to system memory and `b` becomes device memory; the same
+// call moves them back. Nothing is allocated, so it cannot run out of memory.
+int citron_swap_ranges(Compute *c, const uint64_t *triples, uint32_t count) {
+    VkResult rc;
+    if (!c->backing || c->borrows_local || !count) return VK_ERROR_INITIALIZATION_FAILED;
+    uint64_t page = c->page, most = 0;
+    for (uint32_t i = 0; i < count; ++i) {
+        const uint64_t *t = triples + 3*i;
+        if (!t[2] || t[0] % page || t[1] % page || t[2] % page || t[0] > c->bytes || t[1] > c->bytes ||
+            t[2] > c->bytes - t[0] || t[2] > c->bytes - t[1] || (t[0] < t[1] + t[2] && t[1] < t[0] + t[2]))
+            return VK_ERROR_INITIALIZATION_FAILED;
+        if (t[2] > most) most = t[2];
+    }
+    uint32_t bind_count = 0, bind_capacity = 4*count;
+    VkBufferCopy *copies = malloc(count * sizeof(*copies));
+    VkSparseMemoryBind *binds = malloc(bind_capacity * sizeof(*binds));
+    uint32_t *old = malloc(most/page * sizeof(*old));
+    VkCommandBuffer tmp = VK_NULL_HANDLE;
+    if (!copies || !binds || !old) { rc = VK_ERROR_OUT_OF_HOST_MEMORY; goto fail; }
+    for (uint32_t i = 0; i < count; ++i) copies[i] = (VkBufferCopy){triples[3*i], triples[3*i+1], triples[3*i+2]};
+    VkCommandBufferAllocateInfo ca = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+        .commandPool = c->commands, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1};
+    CHECK(vkAllocateCommandBuffers(c->device, &ca, &tmp));
+    VkCommandBufferBeginInfo begin = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+        .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
+    CHECK(vkBeginCommandBuffer(tmp, &begin));
+    memory_barrier(tmp, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
+                   VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
+    vkCmdCopyBuffer(tmp, c->local_buffer, c->local_buffer, count, copies);
+    memory_barrier(tmp, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+                   VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+    CHECK(vkEndCommandBuffer(tmp));
+    VkSubmitInfo submit = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &tmp};
+    CHECK(vkQueueSubmit(c->queue, 1, &submit, VK_NULL_HANDLE));
+    CHECK(vkQueueWaitIdle(c->queue));
+    for (uint32_t i = 0; i < count; ++i) {
+        uint32_t ends[2] = {(uint32_t)(triples[3*i]/page), (uint32_t)(triples[3*i+1]/page)}, n = (uint32_t)(triples[3*i+2]/page);
+        memcpy(old, c->backing + ends[0], n * sizeof(*old));
+        memcpy(c->backing + ends[0], c->backing + ends[1], n * sizeof(*old));
+        memcpy(c->backing + ends[1], old, n * sizeof(*old));
+        for (int side = 0; side < 2; ++side) {
+            for (uint32_t p = 0, run; p < n; p += run) {
+                uint32_t v = c->backing[ends[side] + p];
+                for (run = 1; p+run < n && c->backing[ends[side] + p+run] == v+run; ++run);
+                if (bind_count == bind_capacity) {
+                    VkSparseMemoryBind *more = realloc(binds, 2*bind_capacity * sizeof(*binds));
+                    if (!more) { rc = VK_ERROR_OUT_OF_HOST_MEMORY; goto fail; }
+                    binds = more;
+                    bind_capacity *= 2;
+                }
+                binds[bind_count++] = (VkSparseMemoryBind){.resourceOffset = (VkDeviceSize)(ends[side] + p) * page,
+                    .size = (VkDeviceSize)run * page, .memory = v >> 31 ? c->host_memory : c->local_memory,
+                    .memoryOffset = (VkDeviceSize)(v & 0x7fffffffu) * page};
+            }
+        }
+    }
+    VkSparseBufferMemoryBindInfo buffer = {.buffer = c->local_buffer, .bindCount = bind_count, .pBinds = binds};
+    VkBindSparseInfo info = {.sType = VK_STRUCTURE_TYPE_BIND_SPARSE_INFO, .bufferBindCount = 1, .pBufferBinds = &buffer};
+    CHECK(vkQueueBindSparse(c->queue, 1, &info, VK_NULL_HANDLE));
+    CHECK(vkQueueWaitIdle(c->queue));
+fail:
+    if (tmp) vkFreeCommandBuffers(c->device, c->commands, 1, &tmp);
+    free(copies);
+    free(binds);
+    free(old);
     return rc;
 }
 
@@ -945,5 +1026,8 @@ int citron_run_target(Compute **groups, uint32_t count, int head, uint32_t mode,
     if (checkpoint) { steps[2*n] = trunk; steps[2*n+1] = 5; ++n; }
     steps[2*n] = head ? count : trunk;
     steps[2*n+1] = mode;
-    return run_sequence(groups,count,steps,n+1,0);
+    // Without the head this is a prompt batch or a state copy, which can
+    // outlast the driver's job timeout as one job (see run_sequence). Decode
+    // and verification rounds finish in milliseconds and stay one job.
+    return run_sequence(groups,count,steps,n+1,!head && mode != 0);
 }

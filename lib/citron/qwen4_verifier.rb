@@ -264,7 +264,9 @@ module Citron
         companion_bytes += block.resident_arena_bytes
       end
       # The drafter loads after the target and shares its device.
-      ExpertOffload.report(ExpertOffload.plan(groups, gpu_index: gpu_index, extra: companion_bytes))
+      offload = ExpertOffload.plan(groups, gpu_index: gpu_index, extra: companion_bytes)
+      ExpertOffload.report(offload)
+      residency = offload&.residency
       embedding = Qwen4Embedding.new(model)
       lifetime&.defer { embedding.close }
       bind = lambda do |active,device|
@@ -273,11 +275,11 @@ module Citron
           block.run(resident:true,previous:[ctx,trunk.output],gpu_index:gpu_index,readback:false,lifetime:lifetime) do |block_ctx,block_arena,_|
             logits.run(resident:true,previous:[block_ctx,block.output],gpu_index:gpu_index,lifetime:lifetime) do |logits_ctx,logits_arena,_|
               drafter = [[block,block_ctx,block_arena],[logits,logits_ctx,logits_arena]]
-              work.call(new(active,embedding,capacity,candidates,device,batch,sampling,track: !!lifetime,mtp:drafter,vision:vision))
+              work.call(new(active,embedding,capacity,candidates,device,batch,sampling,track: !!lifetime,mtp:drafter,vision:vision,residency:residency))
             end
           end
         elsif active.size == groups.size
-          work.call(new(active,embedding,capacity,candidates,device,batch,sampling,track: !!lifetime,vision:vision))
+          work.call(new(active,embedding,capacity,candidates,device,batch,sampling,track: !!lifetime,vision:vision,residency:residency))
         else
           g = groups.fetch(active.size)
           prev = [active.last[1],active.last[0].output] unless active.empty?
@@ -291,7 +293,8 @@ module Citron
       embedding&.close unless lifetime
     end
 
-    def initialize(active, embedding, capacity, candidates, device, batch, sampling=nil, track: false, mtp: nil, vision: nil)
+    def initialize(active, embedding, capacity, candidates, device, batch, sampling=nil, track: false, mtp: nil, vision: nil, residency: nil)
+      @residency = residency
       @active, @embedding, @capacity, @candidates, @device = active, embedding, capacity, candidates, device
       @batch = batch
       @chain = active.map { |_,ctx,_| ctx }
@@ -315,6 +318,7 @@ module Citron
     def kv_bytes(tokens) = @cached.sum { |g,_,_| g.kv_bytes(tokens) }
 
     def transfer_kv(tokens, data = nil)
+      @residency&.reach(tokens) if data
       reader = data&.each
       @cached.flat_map { |g,ctx,_| g.transfer_kv(ctx,tokens,reader) }
     end
@@ -364,14 +368,20 @@ module Citron
 
     def active_weight_bytes(gguf: false) = @active.sum { |g,_,_| g.active_weight_bytes(gguf:gguf) }
 
-    def prefill(ids)
+    # `ahead` holds the tokens that a later call will prefill after `ids`.
+    def prefill(ids,ahead=[])
       raise 'pending verification' if @pending
       raise RangeError, 'prompt exceeds context' if @position+ids.size > @capacity
+      @residency&.reach(@position+ids.size+ahead.size, prompt: true)
       offset = 0
       widths = [[@batch,1]] + @active.first.first.tail_modes + [[1,0]]
+      # Each full batch asks for the n-gram rows of the batch after it, so
+      # that they arrive from the file while the GPU works.
+      upcoming = ids+ahead
+      @embedding.prefetch(plain(upcoming.first(@batch)))
       widths.each do |width,mode|
         while offset+width <= ids.size
-          forward(ids.slice(offset,width),mode,false)
+          forward(ids.slice(offset,width),mode,false,ahead:(upcoming.slice(offset+width,@batch) if width == @batch))
           yield(@position-width,width) if block_given?
           offset += width
         end
@@ -475,8 +485,9 @@ module Citron
       @deferred_restore = nil
     end
 
-    def forward(ids,mode,head,checkpoint:false)
+    def forward(ids,mode,head,checkpoint:false,ahead:nil)
       raise RangeError, 'input exceeds context' if @position+ids.size > @capacity
+      @residency&.reach(@position+ids.size)
       # Image patches arrive as IDs above the vocabulary, which the cached
       # token history keeps. The model sees the image token and the patch's
       # embedding in their place.
@@ -484,6 +495,7 @@ module Citron
       patches = image_patches(ids)
       ids = plain(ids) unless patches.empty?
       @embedding.write_inputs(@active,ids,patches)
+      @embedding.prefetch(plain(ahead)) if ahead
       positions = (@position...@position+ids.size).to_a.pack('L<*')
       rope = @rope&.rows(@position,slots,@vision)
       @active.each do |g,_,arena|

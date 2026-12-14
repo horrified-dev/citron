@@ -54,7 +54,7 @@ module Citron
           # Everything before this suffix falls out of the drafter's sliding window.
           @drafter.rewind(nil)
         end
-        @target.prefill(ids.slice(pos,stop-pos)) do |first,n|
+        @target.prefill(ids.slice(pos,stop-pos),ids.slice(stop,SPACING) || []) do |first,n|
           next unless @drafter
           offset = [stop-2048-first,0].max
           retained = [n-2048,0].max

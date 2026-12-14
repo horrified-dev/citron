@@ -92,7 +92,9 @@ module Citron
       rng = Random.new(seed)
       graphs << Qwen4.new(model, [], capacity, logits: true, langfix: langfix, greedy: greedy, candidates: greedy ? 0 : top_k, sampling: sampling)
       phase = LangFixPhase.new(vocab,ids) if langfix
-      ExpertOffload.report(ExpertOffload.plan(graphs, gpu_index: gpu_index))
+      offload = ExpertOffload.plan(graphs, gpu_index: gpu_index)
+      ExpertOffload.report(offload)
+      residency = offload&.residency
       with_groups(graphs, gpu_index) do |active|
         chain = active.map { |_,ctx,_| ctx }
         gib = 1024.0**3
@@ -106,9 +108,14 @@ module Citron
         widths = [[batch,1]] + graphs.first.tail_modes
         prompt_start = clock
         prefill_seconds = prompt_eval_seconds = nil
+        # Each full batch asks for the n-gram rows of the batch after it, so
+        # that they arrive from the file while the GPU works.
+        embedding.prefetch(ids.first(batch))
+        residency&.reach(ids.size, prompt: true)
         widths.each do |width, mode|
           while width > 1 && pos+width < ids.size
             embedding.write_inputs(active,ids.slice(pos,width))
+            embedding.prefetch(ids.slice(pos+width,batch)) if width == batch
             positions = (pos...pos+width).to_a.pack('L<*')
             active[0...-1].each do |g,_,arena|
               arena[g.position*4,positions.bytesize] = positions
@@ -135,6 +142,7 @@ module Citron
             arena[g.position*4,4] = position
           end
           pos += 1
+          residency&.reach(pos)
           graphs.last.write_langfix_phase(active.last.last,phase,[id]) if phase && pos >= ids.size
           if history && pos >= ids.size
             history = graphs.last.write_penalty_history(active.last.last, history, [id])

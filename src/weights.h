@@ -6,6 +6,9 @@ void *citron_map_weights(int fd, size_t bytes);
 void citron_unmap_weights(void *base, size_t bytes);
 int citron_gather_rows(const uint8_t *table, int type, int cols, uint32_t rows,
                    const uint32_t *ids, int count, int copies, float *out, int prefetch);
+int citron_prefetch_rows(const uint8_t *table, int type, int cols, uint32_t rows,
+                         const uint32_t *ids, int count);
+void citron_prefetch_wait(void);
 void citron_ple_rows(const uint32_t *ids, size_t count, uint32_t *history, size_t depth,
                  const uint64_t *multipliers, const uint32_t *offsets, const uint32_t *sizes,
                  size_t per_gram, uint32_t eos, uint32_t *rows);

@@ -139,14 +139,17 @@ Use `--langfix` to reduce unintended language switching in the answer. Citron sk
 Citron also runs on the 16 GB Radeon RX 9060 XT. The model and a 256K-token context do not fit there, so Citron keeps the least-used experts in system memory and leaves the rest on the board. It measures the board's free memory at startup, moves only as many experts as needed, and reports the amount:
 
 ```
-expert offload: 2996 experts (3.881 GiB) in system memory, 3.4% of profiled routing
+context offload: the first 32768 of 262144 tokens in device memory and more as a conversation grows, the rest (2.324 GiB) in system memory
+expert offload: 2590 experts (3.375 GiB) in system memory, 4.1% of profiled routing
 ```
+
+The attention cache of the context goes first, because the part of it that no conversation has reached yet costs nothing in system memory. The cache of the first 32,768 tokens starts on the board. When a conversation grows past that, Citron exchanges the memory behind the next 16,384 tokens of cache with that of the least-used experts still on the board, so the tokens in use always have their cache there, and three shorter prompts in a row return the memory to the experts. Nothing is allocated for an exchange and results do not depend on where a page lives. On the 9060 XT with a 262,144-token context, the MTP drafter and the image encoder on the board, this left 2,590 experts in system memory where 4,434 were before, and eight requests decoded 9% to 27% faster with the same seeded output.
 
 The GPU reads those experts over PCIe from pinned system memory, so keep that much RAM free. The n-gram table stays memory-mapped from disk as before. The order comes from `lib/citron/qwen4-expert-usage.bin`, which counts how often each expert was routed to over a corpus of mostly technical prose and code.
 
 Which experts move matters, because a read from system memory is far slower than one from the board, and the percentage in that line is measured on the map's own corpus. On a 9060 XT with 4,199 experts moved (a 262,144-token context, the MTP drafter and the image encoder on the board), the shipped map sent 27% of the expert reads of everyday answers to system memory. A map that `./setup.sh` made from the model's own answers and local text sent 16% of them there, on samples it had not seen, and three unrelated requests ran at 92 tokens per second instead of 77. To count over text by hand, run `diagnostics/expert-usage "$model" usage.bin 4096 FILE...` (it reads up to 4,096 tokens of each file and needs the board to itself) and point `CITRON_EXPERT_USAGE` at the result.
 
-Set `CITRON_HOST_EXPERTS` to a size in GiB to move a fixed amount, or to `off` to keep every expert on the board. A smaller `--context-size` also reduces the amount.
+Set `CITRON_HOST_EXPERTS` to a size in GiB to move a fixed amount, or to `off` to keep every expert on the board. A smaller `--context-size` also reduces the amount. `CITRON_RESIDENT_CONTEXT` sets the context that starts on the board in tokens, or keeps all of it there with `all`; `CITRON_RESIDENT_GROWTH=off` keeps that part from growing, and `CITRON_RESIDENT_LOG=1` reports each change.
 
 ### Command-line Mode
 

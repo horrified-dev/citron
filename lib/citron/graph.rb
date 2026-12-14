@@ -71,6 +71,14 @@ module Citron
       end
     end
 
+    # [byte offset, bytes per token, tokens] of each attention cache. A token's
+    # keys and values are consecutive, so the cache of the tokens from some
+    # position on is one range. The pooled index keys are read in full for
+    # every token and are not listed.
+    def context_caches
+      @kv_layout.filter_map { |offset,stride,ratio| [offset*4,stride*4,@capacity] if ratio == 1 }
+    end
+
     attr_accessor :workspace_bytes
     # Byte ranges of the resident arena kept in system memory (ExpertOffload).
     attr_accessor :host_ranges

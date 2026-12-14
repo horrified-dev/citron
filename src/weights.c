@@ -1,5 +1,7 @@
 #include <stdint.h>
 #include <omp.h>
+#include <pthread.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
 #include <unistd.h>
@@ -23,7 +25,71 @@ void *citron_map_weights(int fd, size_t bytes) {
     void *base = mmap(NULL, bytes, PROT_READ, MAP_PRIVATE, fd, 0);
     return base == MAP_FAILED ? NULL : base;
 }
-void citron_unmap_weights(void *base, size_t bytes) { munmap(base, bytes); }
+void citron_unmap_weights(void *base, size_t bytes) {
+    citron_prefetch_wait();
+    munmap(base, bytes);
+}
+
+// Ask the kernel to read the pages of these rows. A call returns once the
+// reads are queued, which takes as long as the reads themselves when the
+// device's queue is full.
+static void prefetch_rows(const uint8_t *table, size_t stride, const uint32_t *ids, int count) {
+    size_t page_size = (size_t)getpagesize();
+    for (int i = 0; i < count; ++i) {
+        uintptr_t row = (uintptr_t)(table + ids[i] * stride);
+        uintptr_t page = row - row % page_size;
+        madvise((void *)page, row - page + stride, MADV_WILLNEED);
+    }
+}
+
+// The one request that a background thread is queueing.
+static struct {
+    pthread_t thread;
+    int running;
+    const uint8_t *table;
+    size_t stride;
+    uint32_t *ids;
+    int count;
+} ahead;
+
+static void *prefetch_ahead(void *unused) {
+    (void)unused;
+    prefetch_rows(ahead.table, ahead.stride, ahead.ids, ahead.count);
+    return NULL;
+}
+
+// Wait until the background request is queued. A table is unmapped after this.
+void citron_prefetch_wait(void) {
+    if (!ahead.running) return;
+    pthread_join(ahead.thread, NULL);
+    free(ahead.ids);
+    ahead.ids = NULL;
+    ahead.running = 0;
+}
+
+// Read the pages of these rows in the background, so that the caller can
+// hand a batch to the GPU meanwhile. The request is advisory: when it
+// cannot start, a later gather reads the rows itself.
+int citron_prefetch_rows(const uint8_t *table, int type, int cols, uint32_t rows,
+                         const uint32_t *ids, int count) {
+    for (int i = 0; i < count; ++i) if (ids[i] >= rows) return -1;
+    citron_prefetch_wait();
+    if (count <= 0) return 0;
+    uint32_t *copy = malloc((size_t)count * sizeof(*copy));
+    if (!copy) return 0;
+    memcpy(copy, ids, (size_t)count * sizeof(*copy));
+    ahead.table = table;
+    ahead.stride = ggml_row_size(type, cols);
+    ahead.ids = copy;
+    ahead.count = count;
+    if (pthread_create(&ahead.thread, NULL, prefetch_ahead, NULL)) {
+        free(copy);
+        ahead.ids = NULL;
+        return 0;
+    }
+    ahead.running = 1;
+    return 0;
+}
 
 int citron_gather_rows(const uint8_t *table, int type, int cols, uint32_t rows,
                    const uint32_t *ids, int count, int copies, float *out, int prefetch) {
@@ -31,15 +97,8 @@ int citron_gather_rows(const uint8_t *table, int type, int cols, uint32_t rows,
     if (!decode && type != GGML_TYPE_F32) return -1;
     size_t stride = ggml_row_size(type, cols);
     for (int i = 0; i < count; ++i) if (ids[i] >= rows) return -1;
-    if (prefetch && count > 1) {
-        // Let independent file reads overlap before consuming a speculative block.
-        size_t page_size = (size_t)getpagesize();
-        for (int i = 0; i < count; ++i) {
-            uintptr_t row = (uintptr_t)(table + ids[i] * stride);
-            uintptr_t page = row - row % page_size;
-            madvise((void *)page, row - page + stride, MADV_WILLNEED);
-        }
-    }
+    // Let independent file reads overlap before consuming a speculative block.
+    if (prefetch && count > 1) prefetch_rows(table, stride, ids, count);
     int threads = omp_get_max_threads();
     if (threads > 8) threads = 8;
     #pragma omp parallel for schedule(static) num_threads(threads) if(count >= 256 && (size_t)count*cols >= 262144)
