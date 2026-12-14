@@ -5,7 +5,7 @@
 #include <string.h>
 
 #define MAX_TIMESTAMPS 8192
-#define EXTRA_COMMANDS 23
+#define EXTRA_COMMANDS 31
 #define UPLOAD_MARGIN (256u << 20)
 
 typedef struct { uint64_t device; uint32_t bytes, host; } TransferSpan;

@@ -294,6 +294,17 @@ module Citron
       File.binwrite(path, [MAGIC,layers,experts,*counts].pack('a4L<*'))
     end
 
+    # Whether a plan moves enough experts to system memory for the graphs to
+    # be built again with the kernels that read them fastest from there
+    # (`host_experts`). Below one expert in fifty the two choices are level.
+    HOST_KERNELS = 50
+
+    def self.host_kernels?(plan, graphs)
+      return false unless plan
+      experts = graphs.sum { |graph| graph.expert_tensors.map { |layer,_,_,count| [layer,count] }.uniq.sum(&:last) }
+      plan.experts*HOST_KERNELS > experts
+    end
+
     # Bytes that must leave the device for these graphs to fit, given what
     # else the caller will allocate there. CITRON_HOST_EXPERTS sets the amount
     # in GiB, or keeps every expert on the device with "off".

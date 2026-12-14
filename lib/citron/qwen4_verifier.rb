@@ -282,23 +282,32 @@ module Citron
       options = {split_ffn: split_ffn, prompt_tokens: prompt_tokens, prompt_cache_layer: mtp ? nil : layers-1}
       # Images give rows rotary positions that differ from their cache slots.
       options[:spatial] = true if vision
-      if ordinary
-        groups = Qwen4CompletionGraph.groups(model,0...layers,capacity,batch,looped:looped,**options)
-        groups << Qwen4.new(model,[],capacity,logits:true,langfix:langfix,candidates:candidates,sampling:sampling,runtime_penalties:runtime_sampling)
-      else
-        groups = Qwen4VerifierGraph.groups(model,0...layers,capacity,batch,taps:taps,looped:looped,device_features:device_features,**options)
-        groups << Qwen4VerifierGraph.new(model,[],capacity,batch:8,logits:true,langfix:langfix,candidates:candidates,sampling:sampling,runtime_penalties:runtime_sampling)
+      assemble = lambda do |options|
+        if ordinary
+          groups = Qwen4CompletionGraph.groups(model,0...layers,capacity,batch,looped:looped,**options)
+          groups << Qwen4.new(model,[],capacity,logits:true,langfix:langfix,candidates:candidates,sampling:sampling,runtime_penalties:runtime_sampling)
+        else
+          groups = Qwen4VerifierGraph.groups(model,0...layers,capacity,batch,taps:taps,looped:looped,device_features:device_features,**options)
+          groups << Qwen4VerifierGraph.new(model,[],capacity,batch:8,logits:true,langfix:langfix,candidates:candidates,sampling:sampling,runtime_penalties:runtime_sampling)
+        end
+        extra = companion_bytes
+        if mtp
+          block = Qwen4MtpGraph.new(mtp,layers,capacity,batch:batch,prompt_tokens:prompt_tokens,split_ffn:split_ffn,spatial: !!vision)
+          scratch = (groups+[block]).filter_map(&:workspace_bytes).max
+          (groups+[block]).each { |g| g.workspace_bytes = scratch if g.workspace_bytes }
+          logits = Qwen4MtpHead.new(model,[],capacity,logits:true,candidates:MTP::CANDIDATES,owner:groups.last,start:groups.last.arena_bytes/4)
+          groups.last.storage_bytes = logits.arena_bytes
+          extra += block.resident_arena_bytes
+        end
+        # The drafter loads after the target and shares its device.
+        [groups, block, logits, ExpertOffload.plan(groups, gpu_index: gpu_index, extra: extra)]
       end
-      if mtp
-        block = Qwen4MtpGraph.new(mtp,layers,capacity,batch:batch,prompt_tokens:prompt_tokens,split_ffn:split_ffn,spatial: !!vision)
-        scratch = (groups+[block]).filter_map(&:workspace_bytes).max
-        (groups+[block]).each { |g| g.workspace_bytes = scratch if g.workspace_bytes }
-        logits = Qwen4MtpHead.new(model,[],capacity,logits:true,candidates:MTP::CANDIDATES,owner:groups.last,start:groups.last.arena_bytes/4)
-        groups.last.storage_bytes = logits.arena_bytes
-        companion_bytes += block.resident_arena_bytes
+      groups, block, logits, offload = assemble.call(options)
+      # Only the plan says how many experts stay in system memory, and the
+      # kernels that suit them are chosen when a graph is built.
+      if ExpertOffload.host_kernels?(offload, groups)
+        groups, block, logits, offload = assemble.call(options.merge(host_experts: true))
       end
-      # The drafter loads after the target and shares its device.
-      offload = ExpertOffload.plan(groups, gpu_index: gpu_index, extra: companion_bytes)
       ExpertOffload.report(offload)
       residency, following = offload&.residency, offload&.following
       embedding = Qwen4Embedding.new(model)

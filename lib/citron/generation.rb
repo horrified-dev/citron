@@ -86,13 +86,18 @@ module Citron
     def ordinary(model, vocab, ids, limit, start, sampling, capacity, batch, seed, langfix:, gpu_index:, looped:)
       layers = model.metadata.fetch('qwen4exp.block_count') - model.metadata.fetch('qwen4exp.nextn_predict_layers')
       embedding = Qwen4Embedding.new(model)
-      graphs = Qwen4CompletionGraph.groups(model,0...layers,capacity,batch,looped:looped,prompt_tokens:ids.size-1,prompt_cache_layer:layers-1)
       greedy = sampling.greedy_throughout?
       top_k = sampling.top_k
       rng = Random.new(seed)
-      graphs << Qwen4.new(model, [], capacity, logits: true, langfix: langfix, greedy: greedy, candidates: greedy ? 0 : top_k, sampling: sampling)
+      assemble = lambda do |**options|
+        graphs = Qwen4CompletionGraph.groups(model,0...layers,capacity,batch,looped:looped,prompt_tokens:ids.size-1,prompt_cache_layer:layers-1,**options)
+        graphs << Qwen4.new(model, [], capacity, logits: true, langfix: langfix, greedy: greedy, candidates: greedy ? 0 : top_k, sampling: sampling)
+        [graphs, ExpertOffload.plan(graphs, gpu_index: gpu_index)]
+      end
+      graphs, offload = assemble.call
+      # Experts in system memory want other kernels (see Qwen4#initialize).
+      graphs, offload = assemble.call(host_experts: true) if ExpertOffload.host_kernels?(offload, graphs)
       phase = LangFixPhase.new(vocab,ids) if langfix
-      offload = ExpertOffload.plan(graphs, gpu_index: gpu_index)
       ExpertOffload.report(offload)
       residency = offload&.residency
       with_groups(graphs, gpu_index) do |active|

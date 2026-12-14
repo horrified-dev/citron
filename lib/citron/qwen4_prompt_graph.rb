@@ -78,11 +78,20 @@ module Citron
     attr_writer :reference
     attr_reader :scratch_bytes, :tail_modes
 
-    # Record a full-size matrix schedule for the aligned part of a known
-    # remainder. The final short schedule consumes real tokens only.
+    # The widths that read what a prompt of unknown length leaves after its
+    # full batches, each with the mode of its schedule. A batch costs a
+    # fixed amount on top of its rows (every expert it routes to is loaded
+    # once), so a remainder is read in few wide batches, not many narrow
+    # ones: at most one of each width, then single rows.
+    GENERAL_TAILS = [[1024,25],[512,20],[256,26],[128,27],[64,28],[32,14],[16,29]].freeze
+
+    # For a known length, record a full-size matrix schedule for the aligned
+    # part of the remainder. The final short schedule consumes real tokens
+    # only.
     def self.tail_modes(batch, tokens=nil)
-      bulk = tokens ? (tokens%batch)/128*128 : (batch >= 1024 ? 512 : 0)
-      short = tokens ? tokens%batch%32 : 0
+      return GENERAL_TAILS.select { |width,_| width<batch } unless tokens
+      bulk = (tokens%batch)/128*128
+      short = tokens%batch%32
       [[bulk,20],[32,14],[short,21]].select { |width,_| width>1 && width<batch }
     end
 

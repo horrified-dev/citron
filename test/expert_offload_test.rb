@@ -287,6 +287,16 @@ class ExpertOffloadTest < Minitest::Test
     assert_equal 1, err.scan('expert following: off').size
   end
 
+  # Kernels that suit experts in system memory are worth building the
+  # graphs again for once more than one expert in fifty lives there.
+  def test_enough_experts_in_system_memory_call_for_their_kernels
+    graphs = [Group.new([[0,0,400*PAGE,256],[0,PAGE<<20,400*PAGE,256],[1,PAGE<<21,400*PAGE,256]], nil)]
+    plan = ->(experts) { Citron::ExpertOffload::Plan.new(0, experts) }
+    refute Citron::ExpertOffload.host_kernels?(nil, graphs)
+    refute Citron::ExpertOffload.host_kernels?(plan.call(10), graphs)
+    assert Citron::ExpertOffload.host_kernels?(plan.call(11), graphs)
+  end
+
   def test_the_plan_follows_graphs_that_report_their_routing
     reporting = Struct.new(:expert_tensors, :host_ranges, :report_routing)
     graph = reporting.new([[0,8*PAGE,STRIDE,4]])

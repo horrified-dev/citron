@@ -42,7 +42,7 @@ module Citron
       verifier ? 512 : 768
     end
 
-    def initialize(*args, candidates: 0, langfix: false, sampling: nil, runtime_penalties: false, batch: 1, checkpoints: true, prompt_cache_layer: nil, split_ffn: ENV.key?('CITRON_SPLIT_FFN'), spatial: false, **kwargs)
+    def initialize(*args, candidates: 0, langfix: false, sampling: nil, runtime_penalties: false, batch: 1, checkpoints: true, prompt_cache_layer: nil, split_ffn: ENV.key?('CITRON_SPLIT_FFN'), spatial: false, host_experts: false, **kwargs)
       @spatial = spatial
       @runtime_penalties = runtime_penalties
       @penalties = [0.0,1.0]
@@ -61,7 +61,15 @@ module Citron
       @mixer_low = {}
       @recurrent_pack = {}
       @recurrent_gated = {}
-      @matrix_expert_formats = batch >= 4096 ? WIDE_WMMA_EXPERT_FORMATS : WMMA_EXPERT_FORMATS
+      # The cooperative-matrix expert kernel loads its weights in small steps
+      # between barriers. From device memory that beats the segment kernel;
+      # from system memory each step waits on the bus, and a prompt batch
+      # takes four times as long. A board that keeps experts in system
+      # memory (`host_experts`) uses the segment kernel for all of them.
+      @matrix_expert_formats = if host_experts then []
+                               elsif batch >= 4096 then WIDE_WMMA_EXPERT_FORMATS
+                               else WMMA_EXPERT_FORMATS
+                               end
       @use_langfix = langfix
       @split_ffn = split_ffn
       @candidates = candidates
