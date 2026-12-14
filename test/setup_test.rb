@@ -76,7 +76,9 @@ class SetupTest < Minitest::Test
         end
       end
       script = File.read(File.join(root, 'run_qwen4_35b_a3b_ud_iq3_xxs.sh'))
-      assert script.end_with?(%(--model "$MODEL" --context-size 262144 --draft "$DRAFT" "$@"\n))
+      assert script.end_with?(%(--model "$MODEL" --context-size 262144 --draft "$DRAFT" "${cache[@]}" "$@"\n))
+      assert_includes script, 'SESSIONS="${SESSIONS:-${XDG_CACHE_HOME:-$HOME/.cache}/citron/qwen4_35b_a3b_ud_iq3_xxs.sessions}"'
+      assert_includes script, %([ "$SESSIONS" = off ] || cache=(--cache-file "$SESSIONS")\n)
       assert_includes script, '#   experts   all on the board'
       assert File.executable?(File.join(root, 'run_qwen4_35b_a3b_ud_iq3_xxs.sh'))
       assert File.directory?(File.join(root, 'draft'))
@@ -202,7 +204,7 @@ class SetupTest < Minitest::Test
     assert_includes script, 'export CITRON_TABLE="${CITRON_TABLE:-$TABLE}"'
     assert_includes script, 'for file in "$MODEL" "$TABLE"; do'
     refute_includes script, 'ln -sfn'
-    assert script.end_with?(%(--model "$MODEL" --context-size 131072 "$@"\n))
+    assert script.end_with?(%(--model "$MODEL" --context-size 131072 "${cache[@]}" "$@"\n))
     assert_equal({'CITRON_TABLE' => engram.path}, own.environment)
   end
 
@@ -231,7 +233,7 @@ class SetupTest < Minitest::Test
     assert_includes script, '[ -f "$USAGE" ] && export CITRON_EXPERT_USAGE="${CITRON_EXPERT_USAGE:-$USAGE}"'
     assert_includes script, '#   experts   4,203 of 10,240 (5.441 GiB) in system memory'
     assert script.end_with?(%(exec bin/citron --listen "${LISTEN:-0.0.0.0:9931}" --model "models/Qwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf" ) +
-                            %(--context-size 262144 --draft "$DRAFT" --mmproj "$MMPROJ" --mmproj-gpu "$@"\n))
+                            %(--context-size 262144 --draft "$DRAFT" --mmproj "$MMPROJ" --mmproj-gpu "${cache[@]}" "$@"\n))
     Dir.mktmpdir do |dir|
       path = File.join(dir, 'run.sh')
       File.write(path, script)
@@ -246,9 +248,9 @@ class SetupTest < Minitest::Test
     refute_includes script, 'ln -sfn'
     refute_includes script, 'DRAFT='
     refute_includes script, 'CITRON_EXPERT_USAGE'
-    assert script.end_with?(%(--model "$MODEL" --context-size 131072 --draft "$MODEL" "$@"\n))
+    assert script.end_with?(%(--model "$MODEL" --context-size 131072 --draft "$MODEL" "${cache[@]}" "$@"\n))
     plain = Setup.script(Setup::Config.new(model: own, context: 131_072, drafter: Setup::Drafter.new(:none, nil, 'no drafter')))
-    assert plain.end_with?(%(--model "$MODEL" --context-size 131072 "$@"\n))
+    assert plain.end_with?(%(--model "$MODEL" --context-size 131072 "${cache[@]}" "$@"\n))
   end
 
   def test_the_command_for_a_trial_matches_the_choices

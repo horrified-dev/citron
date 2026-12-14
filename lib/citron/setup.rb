@@ -633,6 +633,8 @@ module Citron
       out += describe(config).map { |line| "#   #{line}".rstrip }
       out += ['#', "# LISTEN sets the address. The default, #{LISTEN}, is reachable from the",
               '# network without a password; LISTEN=127.0.0.1:9931 keeps it to this machine.',
+              '# SESSIONS names the file that keeps the cached conversations from one run',
+              '# to the next. It holds their tokens; SESSIONS=off keeps none.',
               '# Further arguments go to bin/citron, for example --reasoning off.',
               'cd "$(dirname "$0")" || exit 1', '', "MODEL=#{shell(model.path)}"]
       if model.linked?
@@ -654,6 +656,8 @@ module Citron
         files << '"$MMPROJ"'
       end
       out << "USAGE=#{shell(config.usage)}" if config.usage
+      sessions = self.script_name(model.name).delete_prefix('run_').delete_suffix('.sh')
+      out << 'SESSIONS="${SESSIONS:-${XDG_CACHE_HOME:-$HOME/.cache}/citron/' + sessions + '.sessions}"'
       out += ['', "for file in #{files.join(' ')}; do", '    [ -f "$file" ] || { echo "missing $file" >&2; exit 1; }', 'done']
       launch = '"$MODEL"'
       if model.linked?
@@ -672,7 +676,8 @@ module Citron
       arguments << "--draft #{builtin ? launch : '"$DRAFT"'}" if config.drafter&.path
       arguments << '--mmproj "$MMPROJ"' if config.vision
       arguments << '--mmproj-gpu' if config.vision == :gpu
-      out += ['', "exec bin/citron #{arguments.join(' ')} \"$@\""]
+      out += ['', 'cache=()', '[ "$SESSIONS" = off ] || cache=(--cache-file "$SESSIONS")',
+              "exec bin/citron #{arguments.join(' ')} \"${cache[@]}\" \"$@\""]
       out.join("\n") + "\n"
     end
 

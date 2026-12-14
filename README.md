@@ -127,6 +127,12 @@ Reasoning defaults to `high`. Use `--reasoning off|low|high|xhigh` to change it.
 
 A request may set its own temperature, top-k, top-p, penalties and reasoning effort, and the loaded model serves all of them: its output stage always ranks the 64 likeliest tokens and reads the two penalties with each request, so a change of settings does not load the model again. For the same reason the server splits every prompt into batches the same way, whichever request came first.
 
+### Cached Conversations
+
+The server keeps the conversation it last read on the board and parks up to three more in system memory (`--cache-sessions`, `--cache-ram`), so a request reads only the tokens that its conversation gained. The states that a conversation carries from token to token can only be restored where they were saved, which is every 8,192 tokens and at the end of the last prompt. Conversations of one client share their instructions, though, and those rarely end at such a multiple: without more, every new chat reads its system prompt again, from the multiple before its end. The server therefore also saves the states where the first turn after the system turns begins, and wherever a request leaves the cached conversation 256 or more tokens past a saved place, and keeps the last three such places. On a 9060 XT with Q4_K_M, a new chat over the same 5,007-token system prompt took 0.19 to 0.24 seconds to read instead of 3.85, with the same answer as when read from scratch.
+
+`--cache-file FILE` keeps the conversations from one run to the next. The server writes them when it stops (up to 4 GiB, readable by its user only: the file holds the tokens of the conversations) and reads them when it loads the model, if the file comes from the same model files, drafter, context size, code and shaders. After a restart, a 11,875-token chat continued with the 70 tokens of its next turn read in 0.35 seconds; the file was 775 MiB for three conversations, and stopping took two seconds. The run scripts that `./setup.sh` writes pass a file under `~/.cache/citron`; start one with `SESSIONS=off` to keep nothing, or with `SESSIONS=FILE` to keep it elsewhere.
+
 ### Images
 
 With `--listen`, add `--mmproj mmproj-F16.gguf` (the Qwen4 vision projector from a GGUF repository of the model) to accept images. The chat UI then offers image upload, and the API takes OpenAI-style `image_url` content parts holding base64 `data:` URLs. Without the option Citron stays text-only.

@@ -28,6 +28,11 @@ module Citron
       end
     end
 
+    # The system turns that open the conversation, after the header.
+    def preamble
+      @messages.take_while { |msg| msg.is_a?(Hash) && %w[system developer].include?(msg['role']) }.size
+    end
+
     def prompt(sampling)
       @images = []
       header = "<|im_start|>system\nReasoning effort is set to #{Sampling::DEFAULT_EFFORT}."

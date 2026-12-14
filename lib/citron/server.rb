@@ -85,7 +85,7 @@ module Citron
       app&.close
     end
 
-    def initialize(path, context_size:, draft: nil, looped: nil, langfix: false, gpu_index: nil, cache_sessions: 4, cache_ram: 8192, mmproj: nil, mmproj_gpu: false,
+    def initialize(path, context_size:, draft: nil, looped: nil, langfix: false, gpu_index: nil, cache_sessions: 4, cache_ram: 8192, cache_file: nil, mmproj: nil, mmproj_gpu: false,
                    reasoning: Sampling::DEFAULT_EFFORT, seed: draft ? 42 : 1, max_output_tokens: nil, **sampling_options)
       @reasoning, @seed, @max_output_tokens = reasoning, seed, max_output_tokens
       @sampling_options = sampling_options
@@ -103,7 +103,7 @@ module Citron
       # An encoder on the board loads here, before the model is fitted
       # into the memory that remains.
       @vision = Vision.new(mmproj,@model,gpu:mmproj_gpu) if mmproj
-      @cache = PromptCache.new(@model,@vocab,@capacity,draft:draft,looped:looped,langfix:langfix,gpu_index:gpu_index,sessions:cache_sessions,ram_mib:cache_ram,vision:@vision)
+      @cache = PromptCache.new(@model,@vocab,@capacity,draft:draft,looped:looped,langfix:langfix,gpu_index:gpu_index,sessions:cache_sessions,ram_mib:cache_ram,vision:@vision,store:cache_file)
       @slot = Mutex.new
       @created = Time.now.to_i
     end
@@ -207,6 +207,7 @@ module Citron
       ids = @vision.splice(ids, conversation.images) if conversation && !conversation.images.empty?
       room = @capacity - ids.length
       raise ArgumentError, "prompt has #{ids.length} tokens with a context size of #{@capacity}" unless room.positive?
+      marks = [(instructions_end(ids,conversation) if conversation)].compact
       pre_encode = data['n_predict'] == 0 && !data.key?('max_tokens') && !data.key?('max_completion_tokens')
       limit = data.fetch('max_completion_tokens') { data.fetch('max_tokens') { data.fetch('n_predict', @max_output_tokens || room) } }
       limit = room if limit == -1 && !data.key?('max_completion_tokens')
@@ -229,7 +230,7 @@ module Citron
       timings = Timings.new
       generate = proc do |&emit|
         @slot.synchronize do
-          reason, usage = run_completion(timings, ids, limit, seed, sampling, stops, conversation, chat && effort != 'off', reuse, cache_key, &emit)
+          reason, usage = run_completion(timings, ids, limit, seed, sampling, stops, conversation, chat && effort != 'off', reuse, cache_key, marks, &emit)
           stats = timings.to_h
           warn format("citron %s: prefill %d tokens (%.2f tok/s), %d cached; decode %d tokens (%.2f tok/s)",
                       base[:id], stats[:prompt_n], stats[:prompt_per_second], stats[:cache_n],
@@ -284,14 +285,26 @@ module Citron
       res.body = JSON.generate(base.merge(choices: [choice.merge(index: 0, finish_reason: reason)], usage: usage, timings: stats))
     end
 
-    def run_completion(timings, ids, limit, seed, sampling, stops, conversation, thinking, reuse, cache_key)
+    # Where the instructions of a chat end: its first turn that is not a
+    # system turn. The conversations of one client share the tokens before
+    # it, so the prompt cache keeps a checkpoint there.
+    def instructions_end(ids, conversation)
+      @turn_start ||= Vocab.tokens(@vocab,'<|im_start|>')
+      return unless @turn_start.size == 1
+      # The header and the system turns come first.
+      turns = conversation.preamble+1
+      ids.each_with_index { |id,i| return i if id == @turn_start.first && (turns -= 1) < 0 }
+      nil
+    end
+
+    def run_completion(timings, ids, limit, seed, sampling, stops, conversation, thinking, reuse, cache_key, marks = [])
       field = thinking ? :reasoning_content : :content
       emit = proc { |s| yield field,s }
       output = Output.new(stops, &emit)
       call_bytes = nil
       calls = 0
       reason = catch(:stop) do
-        @cache.generate(ids, limit, sampling: sampling, seed: seed, reuse: reuse, key: cache_key, timings: timings) do |id|
+        @cache.generate(ids, limit, sampling: sampling, seed: seed, reuse: reuse, key: cache_key, timings: timings, marks: marks) do |id|
           timings.record_token
           if call_bytes && id == @tool_end
             body = call_bytes.force_encoding('UTF-8').scrub
