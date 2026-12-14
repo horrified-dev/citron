@@ -42,8 +42,10 @@ module Citron
       verifier ? 512 : 768
     end
 
-    def initialize(*args, candidates: 0, langfix: false, sampling: nil, batch: 1, checkpoints: true, prompt_cache_layer: nil, split_ffn: ENV.key?('CITRON_SPLIT_FFN'), spatial: false, **kwargs)
+    def initialize(*args, candidates: 0, langfix: false, sampling: nil, runtime_penalties: false, batch: 1, checkpoints: true, prompt_cache_layer: nil, split_ffn: ENV.key?('CITRON_SPLIT_FFN'), spatial: false, **kwargs)
       @spatial = spatial
+      @runtime_penalties = runtime_penalties
+      @penalties = [0.0,1.0]
       raise ArgumentError, 'supported batches are 1 through 32 or 64, 128, 256, 512, 768, 1024, 2048, 4096 or 8192' unless batch.between?(1,32) || [64,128,256,512,768,1024,2048,4096,8192].include?(batch)
       @prompt_cache_layer = prompt_cache_layer
       @unused_prompt_queries = []
@@ -82,12 +84,20 @@ module Citron
       end
     end
 
+    # The presence and repetition penalties of a head built with
+    # runtime_penalties, which a request may change.
+    attr_writer :penalties
+
     # Each verifier row sees the committed prefix and its own speculative inputs.
     def write_penalty_history(arena, history, ids)
+      # Neutral runtime penalties list no token, which leaves every logit as
+      # it is.
+      listed = !@runtime_penalties || @penalties != [0.0,1.0]
+      tail = @runtime_penalties ? @penalties.map { |value| bits(value) } : []
       rows = ids.map do |id|
         history = (history + [id]).last(Sampling::HISTORY)
-        unique = history.uniq
-        unique.fill(0xffffffff, unique.size...Sampling::HISTORY)
+        unique = listed ? history.uniq : []
+        unique.fill(0xffffffff, unique.size...Sampling::HISTORY) + tail
       end
       data = rows.flatten.pack('L<*')
       arena[@penalty_input*4,data.bytesize] = data
@@ -102,8 +112,12 @@ module Citron
     private
 
     def select_output(greedy)
-      if @sampling&.penalties?
-        @penalty_input = alloc(Sampling::HISTORY)
+      if @runtime_penalties
+        # The two penalties follow each row's tokens in its input.
+        @penalty_input = alloc(penalty_width)
+        record(0, 1, 42, @output, @penalty_input, 0, 0, 1)
+      elsif @sampling&.penalties?
+        @penalty_input = alloc(penalty_width)
         record(0, 1, 42, @output, @penalty_input, bits(@sampling.presence_penalty), bits(@sampling.repetition_penalty))
       end
       return super if @candidates.zero?
@@ -157,9 +171,10 @@ module Citron
     def meta(key) = @model.metadata.fetch("qwen4exp.#{key}")
     def streams = meta('hyper_connection.count')
     def input_width = @emb * streams
+    def penalty_width = Sampling::HISTORY + (@runtime_penalties ? 2 : 0)
     def extra_inputs
       inputs = @ple_input ? [[@ple_input,@emb]] : []
-      inputs << [@penalty_input,Sampling::HISTORY] if @penalty_input
+      inputs << [@penalty_input,penalty_width] if @penalty_input
       inputs << [@reasoning_input,1] if @reasoning_input
       inputs << [@rope,ROPE_WORDS] if @rope
       inputs

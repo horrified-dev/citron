@@ -239,7 +239,7 @@ module Citron
   class Qwen4Verifier
     attr_reader :position, :device
 
-    def self.open(model, capacity, gpu_index: nil, langfix: false, candidates: 20, sampling: nil, taps: [], batch: 32, device_features: false, prompt_tokens: nil, split_ffn: ENV.key?('CITRON_SPLIT_FFN'), ordinary: false, looped: nil, lifetime: nil, companion_bytes: 0, mtp: nil, vision: nil, &work)
+    def self.open(model, capacity, gpu_index: nil, langfix: false, candidates: 20, sampling: nil, taps: [], batch: 32, device_features: false, prompt_tokens: nil, split_ffn: ENV.key?('CITRON_SPLIT_FFN'), ordinary: false, looped: nil, lifetime: nil, companion_bytes: 0, mtp: nil, vision: nil, runtime_sampling: false, &work)
       raise ArgumentError, 'invalid context' unless capacity.between?(1,model.metadata.fetch('qwen4exp.context_length'))
       raise ArgumentError, 'invalid candidate count' unless candidates.between?(1,64)
       layers = model.metadata.fetch('qwen4exp.block_count')-model.metadata.fetch('qwen4exp.nextn_predict_layers')
@@ -250,10 +250,10 @@ module Citron
       options[:spatial] = true if vision
       if ordinary
         groups = Qwen4CompletionGraph.groups(model,0...layers,capacity,batch,looped:looped,**options)
-        groups << Qwen4.new(model,[],capacity,logits:true,langfix:langfix,candidates:candidates,sampling:sampling)
+        groups << Qwen4.new(model,[],capacity,logits:true,langfix:langfix,candidates:candidates,sampling:sampling,runtime_penalties:runtime_sampling)
       else
         groups = Qwen4VerifierGraph.groups(model,0...layers,capacity,batch,taps:taps,looped:looped,device_features:device_features,**options)
-        groups << Qwen4VerifierGraph.new(model,[],capacity,batch:8,logits:true,langfix:langfix,candidates:candidates,sampling:sampling)
+        groups << Qwen4VerifierGraph.new(model,[],capacity,batch:8,logits:true,langfix:langfix,candidates:candidates,sampling:sampling,runtime_penalties:runtime_sampling)
       end
       if mtp
         block = Qwen4MtpGraph.new(mtp,layers,capacity,batch:batch,prompt_tokens:prompt_tokens,split_ffn:split_ffn,spatial: !!vision)
@@ -275,11 +275,11 @@ module Citron
           block.run(resident:true,previous:[ctx,trunk.output],gpu_index:gpu_index,readback:false,lifetime:lifetime) do |block_ctx,block_arena,_|
             logits.run(resident:true,previous:[block_ctx,block.output],gpu_index:gpu_index,lifetime:lifetime) do |logits_ctx,logits_arena,_|
               drafter = [[block,block_ctx,block_arena],[logits,logits_ctx,logits_arena]]
-              work.call(new(active,embedding,capacity,candidates,device,batch,sampling,track: !!lifetime,mtp:drafter,vision:vision,residency:residency))
+              work.call(new(active,embedding,capacity,candidates,device,batch,sampling,track: !!lifetime,mtp:drafter,vision:vision,residency:residency,runtime:runtime_sampling))
             end
           end
         elsif active.size == groups.size
-          work.call(new(active,embedding,capacity,candidates,device,batch,sampling,track: !!lifetime,vision:vision,residency:residency))
+          work.call(new(active,embedding,capacity,candidates,device,batch,sampling,track: !!lifetime,vision:vision,residency:residency,runtime:runtime_sampling))
         else
           g = groups.fetch(active.size)
           prev = [active.last[1],active.last[0].output] unless active.empty?
@@ -293,8 +293,10 @@ module Citron
       embedding&.close unless lifetime
     end
 
-    def initialize(active, embedding, capacity, candidates, device, batch, sampling=nil, track: false, mtp: nil, vision: nil, residency: nil)
+    def initialize(active, embedding, capacity, candidates, device, batch, sampling=nil, track: false, mtp: nil, vision: nil, residency: nil, runtime: false)
       @residency = residency
+      # The candidates a row returns, of those the head computes.
+      @top = candidates
       @active, @embedding, @capacity, @candidates, @device = active, embedding, capacity, candidates, device
       @batch = batch
       @chain = active.map { |_,ctx,_| ctx }
@@ -308,7 +310,16 @@ module Citron
       @tokens = [] if track
       @initial_history = embedding.checkpoint if track
       @position = 0
-      @penalty_history = [] if sampling&.penalties?
+      @penalty_history = [] if sampling&.penalties? || runtime
+    end
+
+    # A head opened with runtime_sampling serves any request: it computes the
+    # most candidates a request may ask for, in order, and applies the
+    # penalties named here. Call it before each generation.
+    def sampling=(sampling)
+      @top = sampling.greedy_throughout? ? 1 : sampling.top_k
+      raise ArgumentError, 'more candidates than the head computes' if @top > @candidates
+      @active.last.first.penalties = [Float(sampling.presence_penalty),Float(sampling.repetition_penalty)]
     end
 
     attr_reader :tokens
@@ -536,7 +547,7 @@ module Citron
       return unless head
       graph,_,arena = @active.last
       bytes = @candidates*8
-      ids.size.times.map { |i| arena[graph.output*4+i*bytes,bytes] }
+      ids.size.times.map { |i| arena[graph.output*4+i*bytes,@top*8] }
     end
   end
 end

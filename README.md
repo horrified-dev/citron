@@ -121,6 +121,8 @@ To listen on another port, use `--listen 9000`. A port alone binds to loopback. 
 
 Reasoning defaults to `high`. Use `--reasoning off|low|high|xhigh` to change it. Both decoders use the [sampling defaults recommended by Unsloth](https://unsloth.ai/docs/jp/moderu/qwen4), including temperature 1.0 with reasoning on and 0.7 with reasoning off. See `bin/citron --help` for all options.
 
+A request may set its own temperature, top-k, top-p, penalties and reasoning effort, and the loaded model serves all of them: its output stage always ranks the 64 likeliest tokens and reads the two penalties with each request, so a change of settings does not load the model again. For the same reason the server splits every prompt into batches the same way, whichever request came first.
+
 ### Images
 
 With `--listen`, add `--mmproj mmproj-F16.gguf` (the Qwen4 vision projector from a GGUF repository of the model) to accept images. The chat UI then offers image upload, and the API takes OpenAI-style `image_url` content parts holding base64 `data:` URLs. Without the option Citron stays text-only.

@@ -6,6 +6,7 @@ class PromptCacheTest < Minitest::Test
   # state, which can rewind only to a saved boundary.
   class Target
     attr_reader :tokens
+    attr_accessor :sampling
     def initialize
       @tokens, @rows = [], []
     end
@@ -39,7 +40,11 @@ class PromptCacheTest < Minitest::Test
 
   def with_cache(sessions: 4, ram_mib: 8192)
     cache = Citron::PromptCache.new(nil,nil,32768,sessions:sessions,ram_mib:ram_mib)
-    open = ->(*, **, &ready) { ready.call(Target.new) }
+    @opens = 0
+    open = lambda do |*, **, &ready|
+      @opens += 1
+      ready.call(@target = Target.new)
+    end
     Citron::Qwen4Verifier.stub(:open, open) { yield cache }
   ensure
     cache.close
@@ -90,13 +95,17 @@ class PromptCacheTest < Minitest::Test
     end
   end
 
-  def test_automatic_restore_and_model_graph_change
+  def test_automatic_restore_and_a_request_with_other_sampling
     with_cache do |cache|
       assert_equal 0,warm(cache,[1,2,3,4])
       assert_equal 0,warm(cache,[5,6,7,8])
       assert_equal 3,warm(cache,[1,2,3,9])
-      @sampling = Citron::Sampling.new(temperature:0.5,top_k:4)
+      assert_same @sampling,@target.sampling
+      @sampling = Citron::Sampling.new(temperature:0.5,top_k:4,presence_penalty:1.5)
       assert_equal 3,warm(cache,[1,2,3,4])
+      # The loaded graphs serve the new settings.
+      assert_equal 1,@opens
+      assert_same @sampling,@target.sampling
     end
   end
 end

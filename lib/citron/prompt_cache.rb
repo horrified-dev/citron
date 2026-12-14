@@ -32,7 +32,7 @@ module Citron
 
     def generate(ids, limit, sampling:, seed:, reuse:, key: nil, timings: nil, &emit)
       sampling = sampling.for_generation(@vocab, ids)
-      bind(sampling,ids.size-1)
+      bind(sampling)
       boundary = ids.size - 1
       position = select_session(key,ids,boundary,reuse)
       unless position == @target.position
@@ -95,29 +95,37 @@ module Citron
 
     private
 
-    def bind(sampling,prompt_tokens)
+    def bind(sampling)
       # Record the long-prompt schedules once; the same graphs accept short tails.
+      # They serve every later request, so their tail schedules are the
+      # general ones and not those that fit this request's prompt. A prompt is
+      # then split into batches the same way whatever came before it.
       # Measure the board once, before these graphs occupy it.
       @device_bytes ||= Compute.device_memory(@gpu_index).first
       batch = Qwen4.prefill_batch(@capacity, model: @model, capacity: @capacity, verifier: !!@draft, looped: @looped,
                                   device_bytes: @device_bytes)
-      candidates = sampling.greedy_throughout? ? 1 : sampling.top_k
-      key = [batch,candidates,sampling.presence_penalty,sampling.repetition_penalty]
-      return if key == @configuration
+      # The head serves every candidate count and penalty, so that a request
+      # which changes them does not load the model again.
+      key = [batch]
+      if key == @configuration
+        @target.sampling = sampling
+        return
+      end
       park(@session_limit) if @target
       release_graph
       @lifetime = Compute::Lifetime.new
       # A qwen4exp file as the draft names the MTP block to draft with.
       mtp = MTP.model(@model,@draft) if @draft && MTP.file?(@draft)
       draft = DraftGraph.new(@draft,8,target:@model) if @draft && !mtp
-      Qwen4Verifier.open(@model,@capacity,gpu_index:@gpu_index,langfix:@langfix,candidates:candidates,sampling:sampling,
+      Qwen4Verifier.open(@model,@capacity,gpu_index:@gpu_index,langfix:@langfix,candidates:Sampling::MAX_TOP_K,runtime_sampling:true,
                          taps:draft ? draft.taps : [],batch:batch,ordinary:!@draft,looped:@looped,device_features:true,
-                         lifetime:@lifetime,prompt_tokens:prompt_tokens,companion_bytes:draft ? draft.arena_bytes : 0,
+                         lifetime:@lifetime,prompt_tokens:nil,companion_bytes:draft ? draft.arena_bytes : 0,
                          mtp:mtp,vision:@vision) do |target|
         @target = target
         @drafter = MTP::Drafter.new(target) if mtp
         draft&.run(buffers:target.draft_buffers,lifetime:@lifetime) { |handle| @drafter = handle }
       end
+      @target.sampling = sampling
       @configuration = key
     end
 

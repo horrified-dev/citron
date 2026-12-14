@@ -393,11 +393,13 @@ void qwen4_op() {
     }
     if(p.op==42) {
         // Each recent token occurs in exactly one lane. Apply penalties before
-        // the full-vocabulary argmax or top-k reduction.
+        // the full-vocabulary argmax or top-k reduction. With p.e set, the
+        // two penalties follow the 64 tokens, so that a request can set them.
         uint id=w[p.b+lane];
         if(id!=0xffffffffu) {
-            float v=readf(p.a+id), repeat=uintBitsToFloat(p.d);
-            put(p.a+id,(v<0.0 ? v*repeat : v/repeat)-uintBitsToFloat(p.c));
+            float v=readf(p.a+id);
+            float presence=uintBitsToFloat(p.e!=0 ? w[p.b+64] : p.c), repeat=uintBitsToFloat(p.e!=0 ? w[p.b+65] : p.d);
+            put(p.a+id,(v<0.0 ? v*repeat : v/repeat)-presence);
         }
         return;
     }
