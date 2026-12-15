@@ -17,9 +17,14 @@ module Citron
     attr_reader :ple_input, :rope
 
     # A board that keeps experts in system memory reads each of them over the
-    # bus once per batch, so wider batches cost less per token. Width 2,048
-    # needs 0.2 GiB more device memory than 1,024, the most compact width.
-    COMPACT_BATCH = 2048
+    # bus once per batch, 29 ms for every GiB of them on a 9060 XT, so wider
+    # batches cost less per token. Width 4,096 needs 0.3 GiB more device
+    # memory than 2,048. At 8,192 the router's ordering of the expert jobs
+    # outgrows the cache and takes back what the width gains.
+    COMPACT_BATCH = 4096
+    # Tokens of a prompt batch whose DeltaNet keys and queries, 1.5 KB a head,
+    # stay in the cache while the rows of the state read them.
+    DELTA_BLOCK = 1024
     COMPACT_DEVICE = 20 << 30
 
     def self.prefill_batch(tokens, verifier: false, model: nil, capacity: nil, looped: nil, device_bytes: nil)
@@ -308,7 +313,14 @@ module Citron
       if @batch >= 32
         params = [args[1],coefficients,args[6],args[7],args[11],vh,@batch,@position]
         shader = @batch >= 128 ? 'qwen4_delta_wave' : 'qwen4_delta_prompt'
-        @prompt_dispatches << [prompt_kernel(shader),params.pack('L*').ljust(64,"\0"),groups/2,1]
+        # Each row of the state walks its head's keys and queries of every
+        # token. Past DELTA_BLOCK tokens those no longer fit the board's
+        # cache, and the walk costs twice as much per token, so a wider
+        # batch takes the same steps a block at a time.
+        blocks = @batch > DELTA_BLOCK ? (0...@batch).step(DELTA_BLOCK).map { |first| [0,first,DELTA_BLOCK] } : [[]]
+        blocks.each do |block|
+          @prompt_dispatches << [prompt_kernel(shader),(params+block).pack('L*').ljust(64,"\0"),groups/2,1]
+        end
         return
       end
       update = args.dup

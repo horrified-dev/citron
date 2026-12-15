@@ -3,7 +3,7 @@
 #extension GL_EXT_control_flow_attributes : require
 layout(local_size_x=32) in;
 layout(binding=0,std430) buffer Arena { uint w[]; };
-layout(push_constant) uniform Params { uint x,coefficients,state,result,kh,vh,batch,position,saved; } p;
+layout(push_constant) uniform Params { uint x,coefficients,state,result,kh,vh,batch,position,saved,first,count; } p;
 float readf(uint i) { return uintBitsToFloat(w[i]); }
 vec4 load4(uint i) { return vec4(readf(i),readf(i+16),readf(i+32),readf(i+48)); }
 
@@ -22,8 +22,12 @@ void main() {
     // output like any row, from the state the real rows leave, which they
     // do not advance.
     uint valid=min(p.batch,w[p.position+p.batch-1]-w[p.position]+1);
+    // A wide batch is run a block of rows at a time, in order: every row of
+    // the state reads its head's keys and queries of the whole block, which
+    // must stay in the cache for that. `count` is zero for the whole batch.
+    uint end=p.count==0 ? p.batch : min(p.batch,p.first+p.count);
     const uint CHUNK=4;
-    for(uint group=0;group<p.batch;group+=CHUNK) {
+    for(uint group=p.first;group<end;group+=CHUNK) {
         vec4 keys0[CHUNK], keys1[CHUNK], queries0[CHUNK], queries1[CHUNK], coeff[CHUNK];
         float values[CHUNK];
         [[unroll]] for(uint i=0;i<CHUNK;i++) {
@@ -36,7 +40,7 @@ void main() {
             values[i]=readf(base+256*p.kh+row);
         }
         [[unroll]] for(uint i=0;i<CHUNK;i++) {
-            if(group+i>=p.batch) break;
+            if(group+i>=end) break;
             vec4 k0=keys0[i], k1=keys1[i], c=coeff[i];
             precise vec4 d0=s0*c.z, d1=s1*c.z;
             precise vec4 pred=d0*k0*c.y;

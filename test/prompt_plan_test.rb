@@ -78,6 +78,16 @@ class PromptPlanTest < Minitest::Test
     assert_equal [[1,0,1]]*5, Graph.read_plan(5,WIDTHS)
   end
 
+  # What a batch of 4,096 leaves is read with one of 2,048 when it fills
+  # one, or in a padded batch of 4,096 when that costs less than its parts.
+  def test_a_wide_batch_leaves_a_remainder_for_the_next_width
+    wide = [[4096,1]]+Graph.tail_modes(4096)+[[1,0]]
+    assert_equal [2048,1024,512,256,128,64,32,16], Graph.tail_modes(4096).map(&:first)
+    assert_equal [[4096,1,4096],[2048,30,2048],[1024,25,952]], Graph.read_plan(4096+3000,wide)
+    assert_equal [[4096,1,3500]], Graph.read_plan(3500,wide)
+    assert_equal [[2048,30,1700]], Graph.read_plan(1700,wide)
+  end
+
   # No plan costs more with padding than without.
   def test_padding_never_costs_more
     cost = ->(plan) { plan.sum { |width,_,_| Graph.batch_cost(width) } }
@@ -91,7 +101,7 @@ class PromptPlanTest < Minitest::Test
     widths = [1,2,8,16,18,32,48,64,128,384,512,1024,2048,4096,8192]
     costs = widths.map { |width| Graph.batch_cost(width) }
     assert_equal costs.sort, costs
-    assert_equal 430, Graph.batch_cost(512)
+    assert_equal 386, Graph.batch_cost(512)
   end
 
   # A known length keeps one schedule for the aligned part of its remainder.

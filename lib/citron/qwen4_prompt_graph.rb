@@ -83,7 +83,7 @@ module Citron
     # fixed amount on top of its rows (every expert it routes to is loaded
     # once), so a remainder is read in few wide batches, not many narrow
     # ones: at most one of each width, then single rows.
-    GENERAL_TAILS = [[1024,25],[512,20],[256,26],[128,27],[64,28],[32,14],[16,29]].freeze
+    GENERAL_TAILS = [[2048,30],[1024,25],[512,20],[256,26],[128,27],[64,28],[32,14],[16,29]].freeze
 
     # The narrowest batch that takes rows of padding. A padded batch repeats
     # its last row at the same position. Such rows write no K/V, complete no
@@ -95,7 +95,7 @@ module Citron
 
     # What a batch of each width costs, in milliseconds on a 9060 XT with
     # Q4_K_M experts partly in system memory. Only the proportions matter.
-    BATCH_COST = {1=>13, 16=>87, 32=>125, 64=>180, 128=>247, 256=>347, 512=>430, 1024=>706, 2048=>1237}.freeze
+    BATCH_COST = {1=>15, 16=>70, 32=>92, 64=>135, 128=>196, 256=>301, 512=>386, 1024=>635, 2048=>1090, 4096=>1989}.freeze
 
     def self.batch_cost(width)
       BATCH_COST.fetch(width) do
