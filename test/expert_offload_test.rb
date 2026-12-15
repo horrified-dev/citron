@@ -75,7 +75,7 @@ class ExpertOffloadTest < Minitest::Test
 
   # Two graphs. The first has two caches of a page per token from pages
   # 1000 and 2000, the second one cache from page 3000 that starts off a page.
-  def residency(resident = 16_384, capacity = 65_536)
+  def residency(resident = Citron::ExpertOffload::Residency::STEP, capacity = 65_536)
     swaps = []
     step = Citron::ExpertOffload::Residency::STEP
     entries = [
@@ -105,7 +105,7 @@ class ExpertOffloadTest < Minitest::Test
     assert_equal 65_536, keeper.resident
     assert_equal %i[a b], swaps.map(&:first)
     # The last page of the off-page cache is partial and never moves.
-    assert_equal 3*16_384-1, swaps.last.last.sum(&:last)/PAGE
+    assert_equal 65_536-Citron::ExpertOffload::Residency::STEP-1, swaps.last.last.sum(&:last)/PAGE
     keeper.reach(65_536)
     assert_equal 2, swaps.size
   end
@@ -117,12 +117,12 @@ class ExpertOffloadTest < Minitest::Test
     grown = swaps.dup
     2.times { keeper.reach(100, prompt: true) }
     # A prompt that needs it all starts the count again.
-    keeper.reach(60_000, prompt: true)
+    keeper.reach(50_000, prompt: true)
     2.times { keeper.reach(100, prompt: true) }
     keeper.reach(100)
     assert_equal grown, swaps
     keeper.reach(100, prompt: true)
-    assert_equal 16_384, keeper.resident
+    assert_equal Citron::ExpertOffload::Residency::STEP, keeper.resident
     # The same trades in reverse order bring every expert page back.
     assert_equal grown.map { |graph,trade| [graph,trade.sort] },
                  swaps.drop(2).map { |graph,trade| [graph,trade.sort] }
@@ -332,8 +332,8 @@ class ExpertOffloadTest < Minitest::Test
 
   def test_resident_context_setting
     before = ENV.delete('CITRON_RESIDENT_CONTEXT')
-    assert_equal 32_768, Citron::ExpertOffload.resident_context(262_144)
-    assert_equal 16_384, Citron::ExpertOffload.resident_context(16_384)
+    assert_equal 8192, Citron::ExpertOffload.resident_context(262_144)
+    assert_equal 4096, Citron::ExpertOffload.resident_context(4096)
     assert_equal 4096, Citron::ExpertOffload.resident_context(4096)
     ENV['CITRON_RESIDENT_CONTEXT'] = 'all'
     assert_equal 262_144, Citron::ExpertOffload.resident_context(262_144)
@@ -352,4 +352,20 @@ class ExpertOffloadTest < Minitest::Test
     assert_nil Citron::ExpertOffload.usage(2, 8, path)
     assert_nil Citron::ExpertOffload.usage(2, 4, path+'.missing')
   end
+
+  def test_a_wider_prompt_batch_is_dear_when_it_moves_routing_off_the_board
+    plan = ->(share) { Citron::ExpertOffload::Plan.new(0, 0, share) }
+    limit = Citron::ExpertOffload::WIDTH_SHARE
+    assert Citron::ExpertOffload.dear?(plan.(0.156), plan.(0.143))
+    assert Citron::ExpertOffload.dear?(plan.(0.008), plan.(0.004))
+    refute Citron::ExpertOffload.dear?(plan.(0.0004), plan.(0.0001))
+    refute Citron::ExpertOffload.dear?(plan.(0.1+limit/2), plan.(0.1))
+    # A board that holds everything at the narrower width has no plan there.
+    assert Citron::ExpertOffload.dear?(plan.(2*limit), nil)
+    refute Citron::ExpertOffload.dear?(plan.(limit/2), nil)
+    # Nothing in system memory, or no usage profile to weigh it with.
+    refute Citron::ExpertOffload.dear?(nil, nil)
+    refute Citron::ExpertOffload.dear?(plan.(nil), plan.(nil))
+  end
+
 end

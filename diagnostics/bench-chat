@@ -1,0 +1,75 @@
+#!/usr/bin/env ruby
+# frozen_string_literal: true
+
+# Asks a running Citron server twenty short prompts, ten everyday questions
+# and ten small coding tasks, each as a new chat with the server's own
+# sampling settings, and reports how fast it wrote the replies:
+#
+#   diagnostics/bench-chat [http://127.0.0.1:9931] [--save FILE]
+#
+# The figures in bench.md come from this script. A rate is all the tokens
+# written over all the time spent writing them, so a long reply weighs more
+# than a short one. Each request has its own seed: an engine repeats its
+# replies from one run to the next, and two engines can be compared on the
+# replies that came out the same.
+
+require 'json'
+require 'net/http'
+require 'uri'
+
+PROMPTS = {
+  'everyday' => [
+    "What's the difference between baking soda and baking powder, and can I use one in place of the other?",
+    'Give me a three-day itinerary for a first visit to Lisbon.',
+    'Explain how a heat pump works, in simple terms.',
+    'Write a short, friendly email asking my landlord to fix a leaking kitchen tap.',
+    'Why is the sky blue during the day and red at sunset?',
+    'I sleep badly. Give me five practical tips for falling asleep faster.',
+    'Summarize the causes of the First World War in about 150 words.',
+    'What should I think about when choosing between a laptop with 16 GB and one with 32 GB of RAM?',
+    'Explain compound interest with a small example with numbers.',
+    'Suggest a week of simple vegetarian dinners, with a shopping list.'
+  ],
+  'coding' => [
+    'Write a Python function that checks whether a string is a palindrome, ignoring case and punctuation.',
+    'Write a JavaScript function that debounces another function.',
+    'Write a Python script that reads a CSV file and prints the average of a numeric column given by name.',
+    'Write a Bash script that renames every .jpeg file in a directory to .jpg.',
+    'Write a SQL query that returns the top 5 customers by total order amount, given the tables customers(id, name) and orders(id, customer_id, amount).',
+    'Implement binary search in C. Return the index of the value, or -1.',
+    'Write a Python class for a simple stack with push, pop, peek and is_empty, with type hints.',
+    'Write a Rust function that returns the n-th Fibonacci number, iteratively.',
+    'Write a Go function that reverses a slice of ints in place, and a small test for it.',
+    'Write a Python function that merges two sorted lists into one sorted list without calling sort().'
+  ]
+}.freeze
+LIMIT = 500
+
+arguments = ARGV.dup
+save = arguments.delete_at(arguments.index('--save')+1) if arguments.include?('--save')
+arguments.delete('--save')
+base = URI(arguments.first || 'http://127.0.0.1:9931')
+http = Net::HTTP.new(base.host, base.port)
+http.read_timeout = 900
+
+rows = PROMPTS.flat_map do |kind, prompts|
+  prompts.each_with_index.map do |prompt, i|
+    body = {messages: [{role: 'user', content: prompt}], max_tokens: LIMIT, seed: 100+i}
+    response = http.post('/v1/chat/completions', JSON.generate(body), 'Content-Type' => 'application/json')
+    abort "HTTP #{response.code}: #{response.body.to_s[0,300]}" unless response.is_a?(Net::HTTPSuccess)
+    reply = JSON.parse(response.body)
+    timings = reply.fetch('timings')
+    choice = reply.fetch('choices').first
+    row = {kind: kind, n: i+1, prompt_tokens: timings['prompt_n'], prompt_ms: timings['prompt_ms'],
+           tokens: timings['predicted_n'], ms: timings['predicted_ms'], finish: choice['finish_reason'],
+           reasoning: choice['message']['reasoning_content'].to_s, answer: choice['message']['content'].to_s}
+    puts format('%-8s %2d | read %3d tokens in %5.2f s | wrote %3d tokens at %6.1f tokens/s | %s',
+                kind, i+1, row[:prompt_tokens], row[:prompt_ms]/1000.0, row[:tokens], row[:tokens]*1000.0/row[:ms], row[:finish])
+    row
+  end
+end
+
+rate = ->(group) { group.sum { |row| row[:tokens] }*1000.0/group.sum { |row| row[:ms] } }
+PROMPTS.each_key { |kind| puts format('%-8s %6.1f tokens/s', kind, rate.(rows.select { |row| row[:kind] == kind })) }
+puts format('%-8s %6.1f tokens/s', 'all', rate.(rows))
+File.write(save, JSON.pretty_generate(rows)) if save

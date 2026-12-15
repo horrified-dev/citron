@@ -128,8 +128,12 @@ module Citron
       # then split into batches the same way whatever came before it.
       # Measure the board once, before these graphs occupy it.
       @device_bytes ||= Compute.device_memory(@gpu_index).first
-      batch = Qwen4.prefill_batch(@capacity, model: @model, capacity: @capacity, verifier: !!@draft, looped: @looped,
-                                  device_bytes: @device_bytes)
+      # CITRON_PROMPT_BATCH names the width; otherwise the widest that suits
+      # the board, or a narrower one where its memory serves experts better.
+      forced = ENV['CITRON_PROMPT_BATCH']&.then { |value| Integer(value) }
+      raise ArgumentError, 'CITRON_PROMPT_BATCH must be at least 8' if forced && forced < 8
+      batch = forced || Qwen4.prefill_batch(@capacity, model: @model, capacity: @capacity, verifier: !!@draft, looped: @looped,
+                                            device_bytes: @device_bytes)
       # The head serves every candidate count and penalty, so that a request
       # which changes them does not load the model again.
       key = [batch]
@@ -146,7 +150,7 @@ module Citron
       Qwen4Verifier.open(@model,@capacity,gpu_index:@gpu_index,langfix:@langfix,candidates:Sampling::MAX_TOP_K,runtime_sampling:true,
                          taps:draft ? draft.taps : [],batch:batch,ordinary:!@draft,looped:@looped,device_features:true,
                          lifetime:@lifetime,prompt_tokens:nil,companion_bytes:draft ? draft.arena_bytes : 0,
-                         mtp:mtp,vision:@vision) do |target|
+                         mtp:mtp,vision:@vision,narrow:forced ? nil : Qwen4::NARROW_BATCH) do |target|
         @target = target
         @drafter = MTP::Drafter.new(target) if mtp
         draft&.run(buffers:target.draft_buffers,lifetime:@lifetime) { |handle| @drafter = handle }

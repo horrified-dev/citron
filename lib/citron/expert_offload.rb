@@ -10,7 +10,10 @@ module Citron
     # Device memory left to the desktop and to driver allocations.
     RESERVE = 384 << 20
     # Tokens of context whose attention cache always stays on the device.
-    RESIDENT_CONTEXT = 32_768
+    # Most conversations are shorter than the context is long, and the cache
+    # of 8,192 tokens is the size of 45 experts of a Q4_K model: on a 9060 XT
+    # a hundred experts more on the device decode about 1% faster.
+    RESIDENT_CONTEXT = 8192
     MINIMUM_RESIDENT = 8192
     MAGIC = 'CXU1'
     USAGE = File.expand_path('qwen4-expert-usage.bin', __dir__)
@@ -25,7 +28,7 @@ module Citron
     # trade back once shorter conversations follow. Where a page lives never
     # changes a result, only how fast the GPU reads it.
     class Residency
-      STEP = 16_384
+      STEP = 8192
       # Prompts in a row that must fit a smaller part before it shrinks.
       PATIENCE = 3
       # `caches` are [byte offset, bytes per token] and `queue` the pages of
@@ -145,9 +148,9 @@ module Citron
       # 64 and 128 rows of eight experts.
       PROMPT = 64*8
       PRIOR = 128*8
-      # Device memory that each graph's exchanges pass through (EXCHANGE_BYTES
-      # in src/compute.c).
-      SCRATCH = 4 << 20
+      # Device memory that the exchanges of every graph pass through
+      # (EXCHANGE_BYTES in src/compute.c).
+      SCRATCH = 32 << 20
       # `host` are the page runs of experts in system memory and `queue`
       # those on the device, least used first: [page, pages, layer*experts+
       # expert]. Residency lends pages of `queue` to the attention cache and
@@ -298,6 +301,19 @@ module Citron
     # be built again with the kernels that read them fastest from there
     # (`host_experts`). Below one expert in fifty the two choices are level.
     HOST_KERNELS = 50
+    # Share of the profiled routing that a wider prompt batch may move to
+    # system memory. On a 9060 XT a point of it costs 2% to 3% of the decoding
+    # speed, on every token of every reply, and the width gains 8% to 17% on
+    # prompts of many thousand tokens only.
+    WIDTH_SHARE = 0.001
+
+    # Whether the plan of a wider prompt batch gives up more of the routing
+    # than the width is worth, next to the plan of a narrower one (nil when
+    # everything fits). Without a usage profile nothing says so.
+    def self.dear?(wide, narrow)
+      return false unless wide&.share
+      wide.share-(narrow&.share || 0) > WIDTH_SHARE
+    end
 
     def self.host_kernels?(plan, graphs)
       return false unless plan
@@ -321,7 +337,7 @@ module Citron
       local, host, page = Compute.device_memory(gpu_index)
       need = required(graphs, extra, local)
       return unless need.positive?
-      need += Following::SCRATCH*graphs.size unless ENV['CITRON_EXPERT_FOLLOWING'] == 'off'
+      need += Following::SCRATCH unless ENV['CITRON_EXPERT_FOLLOWING'] == 'off'
       assign(graphs, need, host, page)
     end
 

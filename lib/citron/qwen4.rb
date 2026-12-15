@@ -22,6 +22,10 @@ module Citron
     # memory than 2,048. At 8,192 the router's ordering of the expert jobs
     # outgrows the cache and takes back what the width gains.
     COMPACT_BATCH = 4096
+    # That memory holds experts otherwise, and a server decodes far more
+    # than it reads: where the experts it would move to system memory are in
+    # use (ExpertOffload.dear?), a server keeps to this width.
+    NARROW_BATCH = 2048
     # Tokens of a prompt batch whose DeltaNet keys and queries, 1.5 KB a head,
     # stay in the cache while the rows of the state read them.
     DELTA_BLOCK = 1024

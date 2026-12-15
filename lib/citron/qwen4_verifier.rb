@@ -284,7 +284,7 @@ module Citron
   class Qwen4Verifier
     attr_reader :position, :device
 
-    def self.open(model, capacity, gpu_index: nil, langfix: false, candidates: 20, sampling: nil, taps: [], batch: 32, device_features: false, prompt_tokens: nil, split_ffn: ENV.key?('CITRON_SPLIT_FFN'), ordinary: false, looped: nil, lifetime: nil, companion_bytes: 0, mtp: nil, vision: nil, runtime_sampling: false, &work)
+    def self.open(model, capacity, gpu_index: nil, langfix: false, candidates: 20, sampling: nil, taps: [], batch: 32, device_features: false, prompt_tokens: nil, split_ffn: ENV.key?('CITRON_SPLIT_FFN'), ordinary: false, looped: nil, lifetime: nil, companion_bytes: 0, mtp: nil, vision: nil, runtime_sampling: false, narrow: nil, &work)
       raise ArgumentError, 'invalid context' unless capacity.between?(1,model.metadata.fetch('qwen4exp.context_length'))
       raise ArgumentError, 'invalid candidate count' unless candidates.between?(1,64)
       layers = model.metadata.fetch('qwen4exp.block_count')-model.metadata.fetch('qwen4exp.nextn_predict_layers')
@@ -313,11 +313,26 @@ module Citron
         # The drafter loads after the target and shares its device.
         [groups, block, logits, ExpertOffload.plan(groups, gpu_index: gpu_index, extra: extra)]
       end
-      groups, block, logits, offload = assemble.call(options)
       # Only the plan says how many experts stay in system memory, and the
       # kernels that suit them are chosen when a graph is built.
-      if ExpertOffload.host_kernels?(offload, groups)
-        groups, block, logits, offload = assemble.call(options.merge(host_experts: true))
+      plan = lambda do
+        built = assemble.call(options)
+        ExpertOffload.host_kernels?(built.last, built.first) ? assemble.call(options.merge(host_experts: true)) : built
+      end
+      groups, block, logits, offload = plan.call
+      # The scratch of a wider prompt batch is device memory that the experts
+      # do without for as long as the model is loaded. A caller that serves
+      # many replies names the width to keep to when that costs too much.
+      if narrow && narrow < batch && offload
+        width, batch = batch, narrow
+        slim = plan.call
+        if ExpertOffload.dear?(offload, slim.last)
+          warn 'prompt batch: %d tokens wide; %d would keep %d more experts, %.1f%% of profiled routing, in system memory' %
+            [narrow, width, offload.experts-(slim.last&.experts || 0), 100*(offload.share-(slim.last&.share || 0))]
+          groups, block, logits, offload = slim
+        else
+          batch = width
+        end
       end
       ExpertOffload.report(offload)
       residency, following = offload&.residency, offload&.following

@@ -34,9 +34,11 @@ struct Compute {
     // The memory behind each page of a sparse arena: the page index within
     // its allocation, with the top bit set for system memory.
     uint32_t *backing, page;
-    // Device memory through which citron_exchange_ranges passes contents.
+    // Device memory through which citron_exchange_ranges passes contents. It
+    // belongs to the first context of a device, which the others name.
     VkBuffer exchange_buffer;
     VkDeviceMemory exchange_memory;
+    Compute *root;
     VkBuffer buffer;
     VkDeviceMemory memory;
     void *mapped;
@@ -317,6 +319,7 @@ int citron_create(Compute **out, uint32_t bytes, const uint32_t *code, size_t le
     c->bytes = bytes;
     c->workspace_bytes = workspace_bytes;
     c->host_table_bytes = host_table_bytes;
+    c->root = parent ? parent->root : c;
     if (parent) {
         c->gpu = gpu = parent->gpu;
         c->device = parent->device;
@@ -696,11 +699,15 @@ fail:
 }
 
 // Bytes that pass through device memory in one job of citron_exchange_ranges.
-#define EXCHANGE_BYTES (4u << 20)
+// A job costs about a tenth of a millisecond before it copies anything, so
+// the contexts of a device share one buffer of this size and not each a small
+// one.
+#define EXCHANGE_BYTES (32u << 20)
 #define EXCHANGE_PIECES 256
 
 static int exchange_scratch(Compute *c) {
     VkResult rc = VK_SUCCESS;
+    c = c->root;
     if (c->exchange_buffer) return rc;
     VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = EXCHANGE_BYTES,
         .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT};
@@ -732,11 +739,11 @@ static int exchange_job(Compute *c, const VkBufferCopy *out, const VkBufferCopy 
     CHECK(vkBeginCommandBuffer(tmp, &begin));
     const VkAccessFlags both = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
     memory_barrier(tmp, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, both);
-    vkCmdCopyBuffer(tmp, c->local_buffer, c->exchange_buffer, pieces, out);
+    vkCmdCopyBuffer(tmp, c->local_buffer, c->root->exchange_buffer, pieces, out);
     memory_barrier(tmp, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, both);
     vkCmdCopyBuffer(tmp, c->local_buffer, c->local_buffer, pieces, across);
     memory_barrier(tmp, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, both);
-    vkCmdCopyBuffer(tmp, c->exchange_buffer, c->local_buffer, pieces, back);
+    vkCmdCopyBuffer(tmp, c->root->exchange_buffer, c->local_buffer, pieces, back);
     memory_barrier(tmp, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
     CHECK(vkEndCommandBuffer(tmp));
@@ -757,8 +764,8 @@ int citron_exchange_ready(Compute *c) {
 
 // As citron_swap_ranges, but both sides keep their contents: with `a` in
 // device memory and `b` in system memory, what was read from the board is
-// afterwards read over the bus and the reverse. The contents pass through a
-// few megabytes of device memory, in jobs short enough for any driver.
+// afterwards read over the bus and the reverse. The contents pass through
+// EXCHANGE_BYTES of device memory, in jobs short enough for any driver.
 int citron_exchange_ranges(Compute *c, const uint64_t *triples, uint32_t count) {
     VkResult rc;
     uint64_t most;
