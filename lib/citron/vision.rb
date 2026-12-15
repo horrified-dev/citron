@@ -22,7 +22,10 @@ module Citron
 
     attr_reader :token, :width
 
-    # `gpu` encodes images on the board, which is faster and takes its memory.
+    # `gpu` encodes images on the board, which is faster and takes its
+    # memory. With :system the board only computes: the encoder's weights and
+    # buffers stay in system memory and cross the bus, which is slower than
+    # the board's memory and faster than the CPU.
     def initialize(path, model, threads: [Etc.nprocessors/2,1].max, gpu: false)
       projector = GGUF.new(path)
       meta = projector.metadata
@@ -36,7 +39,9 @@ module Citron
         sections && sections.first(3) == [(rotary+2)/3,(rotary+1)/3,rotary/3] && sections.drop(3).all?(&:zero?)
       # Image rows hash into the per-layer embeddings as this token does.
       @token = model.metadata.fetch('qwen4exp.ple.image_token_id')
-      @context = VisionNative.open(path,model.path,threads,gpu)
+      # llama.cpp's Vulkan backend reads this when it first opens the board.
+      ENV['GGML_VK_PREFER_HOST_MEMORY'] = '1' if gpu == :system
+      @context = VisionNative.open(path,model.path,threads,gpu ? true : false)
       @images = {}
       @numbers = []
       @recent = []

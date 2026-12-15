@@ -98,6 +98,12 @@ Measured on a Radeon RX 9060 XT serving the UD-IQ3_XXS model with a 262,144-toke
 | Prefill of the 49K-token document | 1046 | 1274 |
 | Prefill of the 243K-token document | 1448 | 949 |
 
+### Drafting from the conversation
+
+With either drafter, Citron also drafts from the conversation itself. When the end of the reply repeats an earlier passage (an edit of code that the prompt holds, a quotation), the tokens that followed that passage are proposed as they stand, and the drafter sits the round out. The target checks them as it checks any draft, so the output keeps its distribution. A copy is not always the better draft, so matches are sorted by their length into three classes, and a class drafts only while its rounds emit tokens no slower than the drafter's own.
+
+The drafters copy well themselves, and a round checks at most eight tokens either way, so what the lookup saves is mostly the drafter's time. On a 9060 XT with Q4_K_M and the MTP drafter, rewriting a 1,845-token file with one identifier renamed ran at 158 tokens per second instead of 139, and at 206 instead of 180 when asked again; with DFlash2 a similar rewrite ran at 187 instead of 176. Replies that copy nothing are unaffected. `CITRON_PROMPT_LOOKUP=off` leaves every round to the drafter.
+
 ### Optional three-pass adapter
 
 Download Jason Titus’s [three-pass adapter](https://huggingface.co/sliderforthewin/Looped-Qwen4-35B-A3B/resolve/1574631bdf25566d969a65292cc41234da4228c8/mlx/default_t3/loop_adapter_mlx.safetensors) and pass its path with `--looped /path/to/loop_adapter_mlx.safetensors`. Add `--draft "$draft_gguf"` to use DFlash2 with the three-pass target.
@@ -110,7 +116,7 @@ Download Jason Titus’s [three-pass adapter](https://huggingface.co/sliderforth
 
 1. **Model.** The Qwen4 GGUFs in `models/`, in the folders its links point to, and in the folders that `CITRON_MODELS` lists (separated by colons). A model's second shard is its n-gram table. Every quantization can also read the table at another precision (Q8_0, BF16, Q5_1 or IQ4_NL), so when the model's folder holds more than one you choose, and the run script then sets `CITRON_TABLE`. Such a table may be the second shard of a neighbour or a file of its own with `engram` in its name. A model without a second shard borrows a neighbour's through links in `models/`.
 2. **Context size**, from 131K tokens to the model's limit.
-3. **Images**: off, or a vision projector with its encoder on the CPU or on the GPU.
+3. **Images**: off, or a vision projector with its encoder on the CPU, on the GPU, or on the GPU from system memory.
 4. **Drafter calibration.** Setup keeps the drafters in `draft/`. Those that are not there yet (the DFlash2 drafter and the MTP block in two sizes, 3.5 GiB together) come from [a repository on the Hugging Face Hub](https://huggingface.co/pinkpink96/Qwen4-35B-A3B-MTP-DFlash2-GGUF); a download that stops is continued by the next run, and each file is checked against its SHA-256. Each usable drafter file in `draft/`, in `exp/` or beside the model, and no drafter, then serves the same three requests with the settings so far, and the fastest is proposed. Allow about half a minute for each.
 5. **Expert map**, on a board that cannot hold every expert. The model answers ten everyday requests, Citron counts which experts it routes to on those answers and on text from this machine (and from a folder of yours, if you name one), and the least used ones become the ones in system memory. The map is kept only if it beats the shipped one on samples it has not seen. This takes about four minutes.
 6. **Run script.** It records the choices and what was measured, and starts the server; `LISTEN` sets its address.
@@ -143,7 +149,7 @@ The server keeps the conversation it last read on the board and parks up to thre
 
 With `--listen`, add `--mmproj mmproj-F16.gguf` (the Qwen4 vision projector from a GGUF repository of the model) to accept images. The chat UI then offers image upload, and the API takes OpenAI-style `image_url` content parts holding base64 `data:` URLs. Without the option Citron stays text-only.
 
-llama.cpp's image library encodes each image, by default on the CPU: that takes no board memory but one second for a small image and about 13 for the largest. Add `--mmproj-gpu` to encode on the GPU through llama.cpp's Vulkan backend instead, which is about ten times faster (0.1 to 1 second on a Radeon RX 9060 XT) and holds about 1.1 GiB of board memory; on a board that offloads experts, that many more of them move to system memory. An image costs one token per 32×32 pixels, up to about 2,100 tokens. The model reads the patches as it reads tokens, each at its row and column, and a cached prompt keeps its images across turns. The option cannot be combined with the three-pass adapter.
+llama.cpp's image library encodes each image, by default on the CPU: that takes no board memory but one second for a small image and 11 to 15 for the largest. Add `--mmproj-gpu` to encode on the GPU through llama.cpp's Vulkan backend instead, which takes 0.1 to 1 second on a Radeon RX 9060 XT and holds about 1.1 GiB of board memory; on a board that offloads experts, that many more of them move to system memory, and with Q4_K_M there text decoded at 94 tokens per second instead of 100. `--mmproj-gpu=system` is between the two: the board computes, but the encoder's weights and buffers stay in system memory and cross the bus. The largest image then takes 4 to 5 seconds, and the board's memory stays with the model. An image costs one token per 32×32 pixels, up to about 2,100 tokens. The model reads the patches as it reads tokens, each at its row and column, and a cached prompt keeps its images across turns. The option cannot be combined with the three-pass adapter.
 
 ### Fixing Language Mixtures
 

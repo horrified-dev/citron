@@ -276,6 +276,21 @@ class SetupTest < Minitest::Test
     end
   end
 
+  # The encoder can run on the GPU from system memory, which the script
+  # and the measuring server both ask for.
+  def test_an_encoder_in_system_memory_is_named_in_the_command
+    own = model
+    config = Setup::Config.new(model: own, context: 131_072, vision: :gpu_system, projector: '/data/mmproj-F16.gguf',
+                               drafter: Setup::Drafter.new(:mtp, own.launch, 'MTP block built into the model'))
+    script = Setup.script(config, date: '2026-12-15')
+    assert_includes script, '#   images    encoded on the GPU from system memory with mmproj-F16.gguf'
+    assert_includes script, '--mmproj "$MMPROJ" --mmproj-gpu=system "${cache[@]}" "$@"'
+    assert_equal ['--mmproj', '/data/mmproj-F16.gguf', '--mmproj-gpu=system'], Setup.command(config, '127.0.0.1:1').last(3)
+    config.vision = :cpu
+    refute_includes Setup.script(config, date: '2026-12-15'), '--mmproj-gpu'
+    assert_includes Setup.script(config, date: '2026-12-15'), '#   images    encoded on the CPU with mmproj-F16.gguf'
+  end
+
   def test_a_model_with_its_own_table_and_block_needs_no_links
     own = model
     config = Setup::Config.new(model: own, context: 131_072, drafter: Setup::Drafter.new(:mtp, own.launch, 'MTP block built into the model'))

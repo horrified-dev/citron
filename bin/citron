@@ -57,7 +57,11 @@ parser = OptionParser.new do |opts|
   opts.separator ''
   opts.separator 'Server options (--listen)'
   opts.on('--mmproj FILE', 'Accept images, with the Qwen4 vision projector GGUF (default off)') { |file| server_options[:mmproj] = file }
-  opts.on('--mmproj-gpu', 'Encode images on the GPU instead of the CPU (takes about 1.1 GiB of its memory)') { server_options[:mmproj_gpu] = true }
+  opts.on('--mmproj-gpu [MEMORY]', %w[board system],
+          'Encode images on the GPU instead of the CPU, with the encoder in the',
+          "board's memory (about 1.1 GiB of it, the default) or in system memory") do |memory|
+    server_options[:mmproj_gpu] = memory == 'system' ? :system : true
+  end
   opts.on('--cache-sessions N', Integer, 'Cached sessions including the active one (default 4)') do |v|
     raise OptionParser::InvalidArgument, 'cache-sessions must be positive' unless v.positive?
     server_options[:cache_sessions] = v

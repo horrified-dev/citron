@@ -1,6 +1,7 @@
 require_relative 'qwen4_verifier'
 require_relative 'draft_graph'
 require_relative 'qwen4_mtp'
+require_relative 'prompt_lookup'
 
 module Citron
   module DFlash2
@@ -61,11 +62,14 @@ module Citron
       def cost(n) = @cost[n] || @unit*RELATIVE_COST.fetch(n)
     end
 
-    def self.decode(v, handle, vocab, anchor, limit, capacity, width, sampling, rng, draft_rng, confidence, adaptive)
+    # `lookup` (PromptLookup) holds the prompt. It then follows the reply and
+    # drafts the rounds in which the reply repeats an earlier passage.
+    def self.decode(v, handle, vocab, anchor, limit, capacity, width, sampling, rng, draft_rng, confidence, adaptive, lookup: nil)
       rounds = emitted = proposed = accepted = 0
       elapsed = Hash.new(0.0)
       emit = lambda do |id|
         break false if Vocab.eog?(vocab,id)
+        lookup&.push(id)
         yield id
         emitted += 1
         emitted<limit
@@ -82,8 +86,14 @@ module Citron
           next
         end
         t = Process.clock_gettime(Process::CLOCK_MONOTONIC)
-        round_start = t if adaptive
-        proposals = if handle.respond_to?(:propose)
+        round_start = t
+        copied = lookup&.propose(width-1)
+        proposals = if copied
+                      # The drafter sits this round out. What the last one
+                      # left for it to consume must not wait for the next.
+                      handle.flush_injection
+                      copied.map { |id| [id,{id=>1.0}] }
+                    elsif handle.respond_to?(:propose)
                       handle.propose(pos,anchor,width,sampling,draft_rng,confidence,adaptive)
                     else
                       DFlash2.propose(handle,pos,anchor,width,sampling,draft_rng,confidence,adaptive)
@@ -98,7 +108,13 @@ module Citron
         v.commit(1+good,defer:true)
         handle.inject(pos,1+good,defer:true)
         elapsed[:commit] += Process.clock_gettime(Process::CLOCK_MONOTONIC)-t
-        adaptive.observe(good,Process.clock_gettime(Process::CLOCK_MONOTONIC)-round_start) if adaptive
+        seconds = Process.clock_gettime(Process::CLOCK_MONOTONIC)-round_start
+        if copied
+          lookup.observe(good,proposals.size,seconds)
+        else
+          lookup&.observe_drafter(good,seconds)
+          adaptive.observe(good,seconds) if adaptive
+        end
         rounds += 1
         accepted += good
         proposed += proposals.size

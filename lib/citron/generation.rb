@@ -242,7 +242,8 @@ module Citron
           handle.inject(ids.size-1,1,defer:true)
           anchor = sampling.sample(first_row,rng)
           first = clock
-          rounds,emitted,proposed,accepted,elapsed = DFlash2.decode(v,handle,vocab,anchor,limit,capacity,width,sampling,rng,draft_rng,confidence,adaptive) { |id| yield id }
+          lookup = PromptLookup.open(ids,vocab,model.tensors.fetch('output.weight').dims.last)
+          rounds,emitted,proposed,accepted,elapsed = DFlash2.decode(v,handle,vocab,anchor,limit,capacity,width,sampling,rng,draft_rng,confidence,adaptive,lookup:lookup) { |id| yield id }
           secs = clock-first
           if times
             times.sort_by { |_,ms| -ms }.each { |name,ms| warn "prefill GPU %d tokens %-28s %.3f ms" % [timed_tokens,name,ms] }
@@ -255,6 +256,7 @@ module Citron
           if rounds>0
             warn "adaptive window: #{adaptive.shortened} shorter, #{adaptive.lengthened} longer than confidence cutoff" if adaptive
             warn "%d rounds, %d/%d accepted, %.3f emitted tokens/round" % [rounds,accepted,proposed,(emitted-1).to_f/rounds]
+            warn "%d of the rounds drafted from the conversation, %d/%d accepted" % [lookup.rounds,lookup.accepted,lookup.proposed] if lookup
             elapsed.each { |name,time| warn "%.3f ms/round %s" % [time*1000/rounds,name] }
           end
         end

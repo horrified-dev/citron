@@ -74,6 +74,9 @@ module Citron
     Offload = Struct.new(:experts, :gib, :share)
     Result = Struct.new(:drafter, :speed, :runs, :offload, :error)
     Config = Struct.new(:model, :context, :vision, :projector, :drafter, :usage, :results, :offload, :speed, keyword_init: true)
+    # Where each choice encodes images, and what the two on the GPU add to the command.
+    ENCODER = {cpu: 'on the CPU', gpu: 'on the GPU', gpu_system: 'on the GPU from system memory'}.freeze
+    GPU_ENCODER = {gpu: '--mmproj-gpu', gpu_system: '--mmproj-gpu=system'}.freeze
 
     # Every request of a trial leaves the sampling settings alone, as an
     # ordinary client does: the model thinks, then answers. Servers before
@@ -358,7 +361,7 @@ module Citron
               '--context-size', config.context.to_s]
       args += ['--draft', config.drafter.path] if config.drafter&.path
       args += ['--mmproj', config.projector] if config.vision
-      args << '--mmproj-gpu' if config.vision == :gpu
+      args << GPU_ENCODER.fetch(config.vision) if GPU_ENCODER.key?(config.vision)
       args
     end
 
@@ -621,7 +624,7 @@ module Citron
       model = config.model
       lines = ["model     #{model.name} (#{gib(model.bytes)})",
                "context   #{commas(config.context)} tokens"]
-      lines << "images    #{config.vision ? "encoded on the #{config.vision.to_s.upcase} with #{File.basename(config.projector)}" : 'off'}"
+      lines << "images    #{config.vision ? "encoded #{ENCODER.fetch(config.vision)} with #{File.basename(config.projector)}" : 'off'}"
       measured = (config.results || []).select(&:speed).sort_by { |r| -r.speed }
       speed = measured.find { |r| r.drafter == config.drafter }&.speed
       lines << "drafter   #{config.drafter.label}#{format(', %.0f tok/s in calibration', speed) if speed}"
@@ -687,7 +690,7 @@ module Citron
       arguments += ["--model #{launch}", "--context-size #{config.context}"]
       arguments << "--draft #{builtin ? launch : '"$DRAFT"'}" if config.drafter&.path
       arguments << '--mmproj "$MMPROJ"' if config.vision
-      arguments << '--mmproj-gpu' if config.vision == :gpu
+      arguments << GPU_ENCODER.fetch(config.vision) if GPU_ENCODER.key?(config.vision)
       out += ['', 'cache=()', '[ "$SESSIONS" = off ] || cache=(--cache-file "$SESSIONS")',
               "exec bin/citron #{arguments.join(' ')} \"${cache[@]}\" \"$@\""]
       out.join("\n") + "\n"
@@ -784,7 +787,7 @@ module Citron
         lines = []
         lines << "model #{@config.model.name}" if @config.model
         lines << "context #{Setup.commas(@config.context)}" if @config.context
-        lines << "images #{@config.vision || 'off'}" if @vision_chosen
+        lines << "images #{@config.vision ? ENCODER.fetch(@config.vision) : 'off'}" if @vision_chosen
         lines << "drafter #{@config.drafter.label}" if @config.drafter
         lines.empty? ? [] : [lines.join(' · ')]
       end
@@ -871,15 +874,17 @@ module Citron
         say
         gpu = board[:vision_gpu]
         options = ['No images',
-                   'Yes, encode them on the CPU: no board memory, 1 to 13 seconds an image',
+                   'Yes, encode them on the CPU: no board memory, 1 to 15 seconds an image',
                    gpu ? 'Yes, encode them on the GPU: about 1.1 GiB of board memory, under a second an image'
-                       : 'Yes, on the GPU (not in this build: needs llama.cpp\'s Vulkan backend)']
-        default = {'cpu' => 2, 'gpu' => gpu ? 3 : 2}.fetch(@settings['vision'], 1)
+                       : 'Yes, on the GPU (not in this build: needs llama.cpp\'s Vulkan backend)',
+                   gpu ? 'Yes, on the GPU with the encoder in system memory: no board memory, up to 5 seconds an image'
+                       : 'Yes, on the GPU from system memory (not in this build)']
+        default = {'cpu' => 2, 'gpu' => gpu ? 3 : 2, 'gpu_system' => gpu ? 4 : 2}.fetch(@settings['vision'], 1)
         loop do
           choice = @screen.choose('Images', options, default: default, back: true)
           return :back if choice == :back
-          next say('  This build cannot encode on the GPU.') if choice == 2 && !gpu
-          @config.vision = [nil, :cpu, :gpu][choice]
+          next say('  This build cannot encode on the GPU.') if choice >= 2 && !gpu
+          @config.vision = [nil, :cpu, :gpu, :gpu_system][choice]
           break
         end
         @config.projector = @config.vision && projector

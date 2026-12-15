@@ -101,8 +101,10 @@ module Citron
       if @drafter
         @drafter.inject(boundary,1,defer:true)
         adaptive = DFlash2::AdaptiveWindow.new if sampling.greedy_throughout?
+        # The reply's own tokens join the lookup as they are emitted.
+        @lookup = @lookup&.continue(ids) || PromptLookup.open(ids,@vocab,@model.tensors.fetch('output.weight').dims.last)
         DFlash2.decode(@target,@drafter,@vocab,token,limit,@capacity,8,sampling,rng,
-                       Random.new(seed ^ 0x85ebca6b),0.35,adaptive,&emit)
+                       Random.new(seed ^ 0x85ebca6b),0.35,adaptive,lookup:@lookup,&emit)
       else
         limit.times do |i|
           break if Vocab.eog?(@vocab,token)
