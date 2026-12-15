@@ -149,6 +149,35 @@ class SetupTest < Minitest::Test
     File.binwrite(path, 'GGUF'+[3,1,split.empty? ? 0 : 1].pack('L<Q<Q<')+split+string.call(tensor)+[2,128,4].pack('L<Q<Q<')+[type,0].pack('L<Q<'))
   end
 
+  # A drafter file as page four reads it: the type of its matrices and of its
+  # two selector tables.
+  def draft_gguf(path, weights, tables)
+    string = ->(text) { [text.bytesize].pack('Q<')+text }
+    tensors = {'fc.weight'=>weights, 'selector_hidden.weight'=>weights,
+               'selector_predecessor.weight'=>tables, 'selector_successor.weight'=>tables}
+    File.binwrite(path, 'GGUF'+[3,tensors.size,0].pack('L<Q<Q<')+
+                        tensors.map { |name, type| string.call(name)+[2,128,4].pack('L<Q<Q<')+[type,0].pack('L<Q<') }.join)
+  end
+
+  def test_a_dflash2_drafter_is_bf16_or_a_supported_quantization_with_bf16_tables
+    require_relative '../lib/citron/draft_graph'
+    assert_equal Citron::DraftGraph::MATRIX_FORMAT.keys, Setup::DFLASH2_WEIGHTS
+    assert_equal Citron::DraftGraph::SELECTOR_TABLES, Setup::DFLASH2_TABLES
+    types = Citron::GGUF::TYPES
+    Dir.mktmpdir do |dir|
+      path = File.join(dir, 'draft.gguf')
+      Setup::DFLASH2_WEIGHTS.each do |type|
+        draft_gguf(path, types.index(type), types.index('BF16'))
+        assert_equal :dflash2, Setup.drafter(path)&.kind, type
+      end
+      # llama-quantize also quantizes the tables unless it is told to keep them.
+      draft_gguf(path, types.index('Q4_K'), types.index('Q4_K'))
+      assert_nil Setup.drafter(path)
+      draft_gguf(path, types.index('IQ4_XS'), types.index('BF16'))
+      assert_nil Setup.drafter(path)
+    end
+  end
+
   def test_a_model_may_read_its_own_table_or_a_q8_table_from_its_folder
     Dir.mktmpdir do |dir|
       first = File.join(dir, 'Model-Q4-00001-of-00002.gguf')

@@ -54,6 +54,10 @@ Add `--draft "$draft_gguf"` to either Citron command below to enable DFlash2.
 
 The Q8_0 file made this way is also [on the Hub, ready-made](https://huggingface.co/pinkpink96/Qwen4-35B-A3B-MTP-DFlash2-GGUF), and `./setup.sh` downloads it.
 
+Citron also reads the drafter in BF16, and in Q6_K, Q5_K or Q4_K (for example `llama-quantize --tensor-type 'selector_.*=bf16' ... Q4_K_M`). The selector tables must stay in BF16 in every case; they are read from system memory. On an RX 9060 XT with the Q4_K_M model, over nine runs each of 350 tokens, the Q4_K_M drafter decoded 94 tokens per second with 44% of its draft tokens accepted, Q8_0 90 with 41%, and BF16 85 with 40%. Single runs differ by more than Q4_K_M and Q8_0 do, so those two draft equally well as far as this shows; Q4_K_M takes 0.12 GiB less device memory than Q8_0, and BF16 0.24 GiB more.
+
+To convert RadixArk’s checkpoint yourself, `diagnostics/convert-dflash2 CHECKPOINT_DIR --target-model-dir QWEN4_DIR --outfile Qwen4-35B-A3B-DFlash2-BF16.gguf` writes the BF16 file with llama.cpp’s converter. Its tensors are the same, bit for bit, as those of gufo-org’s file.
+
 ### Optional MTP Drafter
 
 Qwen4-35B-A3B carries a multi-token prediction (MTP) block: one more layer that reads the trunk's hidden state and predicts the token after the next. Citron can draft with it instead of DFlash2. Pass `--draft` a Qwen4 GGUF that contains the block (`blk.40.nextn.*`), which may be the model file itself or a file holding only the block.

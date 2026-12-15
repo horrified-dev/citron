@@ -37,6 +37,11 @@ module Citron
       ['Qwen4-35B-A3B-DFlash2-Q8_0.gguf', 550_808_832, '7edcdaf1c20aa629e2638fbde50310db5f560aa3dabb863cddf47e7bd185ef18'],
       ['mtp-Qwen4-35B-A3B-Q8_0.gguf', 2_005_577_472, '0a1ed0007c21dcf67b75857e9c8564ff138236ce5b5e4460706c4350cf1e7422']
     ].freeze
+    # The DFlash2 files that Citron reads, as DraftGraph checks them (this
+    # file stays clear of the GPU library): the type of the matrices, and the
+    # two selector tables, which must be BF16.
+    DFLASH2_WEIGHTS = %w[BF16 Q8_0 Q4_K Q5_K Q6_K].freeze
+    DFLASH2_TABLES = %w[selector_predecessor.weight selector_successor.weight].freeze
     # What a download may raise when the network or the server fails.
     NETWORK = [SocketError, SystemCallError, IOError, Timeout::Error, OpenSSL::SSL::SSLError, Net::ProtocolError].freeze
 
@@ -281,7 +286,8 @@ module Citron
       if gguf.metadata['general.architecture'] == 'qwen4exp'
         block = names.any? { |name| name.end_with?('nextn.eh_proj.weight') } && names.none? { |name| name.start_with?('blk.0.') }
         Drafter.new(:mtp, path, "MTP block #{base}") if block
-      elsif gguf.tensors['fc.weight']&.type == 'Q8_0' && gguf.tensors.key?('selector_hidden.weight')
+      elsif DFLASH2_WEIGHTS.include?(gguf.tensors['fc.weight']&.type) && gguf.tensors.key?('selector_hidden.weight') &&
+            DFLASH2_TABLES.all? { |name| gguf.tensors[name]&.type == 'BF16' }
         Drafter.new(:dflash2, path, "DFlash2 #{base}")
       end
     rescue StandardError

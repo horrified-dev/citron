@@ -6,7 +6,12 @@ module Citron
   # Each layer puts its provisional K/V in the eight slots following the ring.
   class DraftGraph
     SELECTOR_TABLES = %w[selector_predecessor.weight selector_successor.weight].freeze
-    MATRIX_FORMAT = {'BF16'=>16, 'Q8_0'=>40, 'Q6_K'=>46}.freeze
+    # The matrix kernels' formats: raw BF16 rows, or 32 plus the GGUF type of
+    # the compact tiles.
+    MATRIX_FORMAT = {'BF16'=>16, 'Q8_0'=>40, 'Q4_K'=>44, 'Q5_K'=>45, 'Q6_K'=>46}.freeze
+    COMPACT = (MATRIX_FORMAT.keys - %w[BF16]).freeze
+    # The target's output projection is shared in the layout of its own graph.
+    HEAD_FORMATS = %w[BF16 Q8_0 Q6_K].freeze
     attr_reader :taps
 
     def arena_bytes = @words*4
@@ -25,8 +30,9 @@ module Citron
       raise 'unsupported DFlash2 architecture' unless expected.all? { |k,v| meta["dflash.#{k}"]==v } &&
         meta['general.architecture']=='dflash' && @taps.size==5 && @taps==@taps.uniq.sort &&
         (meta.fetch('dflash.attention.layer_norm_rms_epsilon')-1e-6).abs<1e-12 && [2,4,8].include?(width)
-      unless @model.tensors.fetch('fc.weight').type=='Q8_0'
-        raise ArgumentError, 'Citron DFlash2 requires a Q8_0 drafter with BF16 selector tables'
+      unless MATRIX_FORMAT.key?(@model.tensors.fetch('fc.weight').type) &&
+             SELECTOR_TABLES.all? { |name| @model.tensors.fetch(name).type=='BF16' }
+        raise ArgumentError, "Citron DFlash2 requires a #{MATRIX_FORMAT.keys.join(', ').sub(/, (\w+)\z/,' or \\1')} drafter with BF16 selector tables"
       end
       @vocab = meta.fetch('tokenizer.ggml.tokens').fetch(:array_length)
       raise 'invalid draft vocabulary' unless @vocab.between?(16,262140) && (@vocab%4).zero? && @mask.between?(0,@vocab-1)
@@ -86,7 +92,7 @@ module Citron
               next
             end
             t = @model.tensors.fetch(name)
-            compact = %w[Q8_0 Q6_K].include?(t.type)
+            compact = COMPACT.include?(t.type)
             Weights.load(io,t,upload+offset*4,false,tile_words:compact ? :compact : nil)
           end
         end
@@ -224,11 +230,11 @@ module Citron
             end
         raise "unsupported draft tensor #{name}: #{t.dims} #{t.type}" unless t.dims==dims && formats.include?(t.type)
       end
-      core = %w[Q8_0]
+      core = MATRIX_FORMAT.keys
       # The CPU decodes embedding rows with ggml, whatever their quantization.
       check.call('token_embd.weight',[2048,@vocab],%w[BF16 Q5_K Q6_K Q8_0 IQ4_NL F16 F32])
       check.call('fc.weight',[10240,2048],core)
-      check.call('output.weight',[2048,@vocab],MATRIX_FORMAT.keys)
+      check.call('output.weight',[2048,@vocab],HEAD_FORMATS)
       %w[enc.output_norm output_norm].each { |name| check.call(name+'.weight',[2048],%w[F32]) }
       check.call('selector_hidden.weight',[2048,256],MATRIX_FORMAT.keys)
       %w[predecessor successor].each { |side| check.call("selector_#{side}.weight",[256,@vocab],%w[BF16]) }

@@ -41,7 +41,7 @@ parser = OptionParser.new do |opts|
   end
   opts.on('--looped FILE', 'Use the three-pass Qwen4 adapter (.safetensors, default off)') { |file| looped = file }
   opts.on('--langfix', 'Apply LangFix v4 to answer tokens (default off)') { langfix = true }
-  opts.on('--draft FILE', 'Draft with a Q8 DFlash2 drafter, or with the MTP block of a Qwen4 GGUF (default off)') { |file| draft = file }
+  opts.on('--draft FILE', 'Draft with a DFlash2 drafter, or with the MTP block of a Qwen4 GGUF (default off)') { |file| draft = file }
   opts.separator ''
   opts.separator 'Generation settings (request defaults with --listen)'
   opts.on('--max-output-tokens N', Integer, 'Output token cap (default remaining context)') { |n| limit = n }

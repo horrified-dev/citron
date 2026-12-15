@@ -1,0 +1,71 @@
+#!/usr/bin/env python3
+"""Convert a DFlash2 draft checkpoint for Qwen4 (safetensors) to a BF16 GGUF.
+
+usage: convert-dflash2 DRAFT_DIR --target-model-dir QWEN4_DIR --outfile OUT.gguf [options]
+
+This runs deps/llama.cpp/convert_hf_to_gguf.py with --outtype bf16 by default; further
+options go to it unchanged. LLAMA_CPP names another llama.cpp checkout. It needs the
+Python packages that script needs (torch, transformers, gguf's requirements).
+
+At llama.cpp 7258196bf that script cannot convert such a checkpoint as it is:
+
+- The Qwen4 vocabulary handler calls super(), so it fails when a draft converter
+  borrows it. The handler below does the same work: it reads the tokenizer from
+  tokenizer-compat/ and names the pre-tokenizer "qwen4".
+- It does not write dflash.target_feature, the hidden state that the drafter reads
+  from the target's layers. For Qwen4 that is the mixed hyper-connection stream,
+  "hc_mixed", which Citron checks for.
+"""
+import json
+import os
+import runpy
+import sys
+from pathlib import Path
+
+llama = os.environ.get("LLAMA_CPP") or str(Path(__file__).resolve().parent.parent / "deps" / "llama.cpp")
+sys.path.insert(0, llama)
+
+import conversion.qwen as qwen          # noqa: E402
+import conversion.qwen4exp as qwen4exp  # noqa: E402
+
+
+def set_vocab(self):
+    compat = self.dir_model / "tokenizer-compat"
+    saved = self.dir_model
+    if not (saved / "tokenizer.json").is_file() and (compat / "tokenizer.json").is_file():
+        self.dir_model = compat
+    try:
+        self._set_vocab_gpt2()
+    finally:
+        self.dir_model = saved
+
+
+base_pre = qwen.DFlashModel.get_vocab_base_pre
+
+
+def get_vocab_base_pre(self, tokenizer):
+    res = base_pre(self, tokenizer)
+    tokenizer_json = self.dir_model / "tokenizer.json"
+    if res == "qwen35" and tokenizer_json.is_file():
+        with open(tokenizer_json, encoding="utf-8") as f:
+            if json.load(f).get("model", {}).get("ignore_merges"):
+                res = "qwen4"
+    return res
+
+
+base_parameters = qwen.DFlashModel.set_gguf_parameters
+
+
+def set_gguf_parameters(self):
+    base_parameters(self)
+    self.gguf_writer.add_string("dflash.target_feature", "hc_mixed")
+
+
+qwen4exp.Qwen4ExpTextModel.set_vocab = set_vocab
+qwen.DFlashModel.get_vocab_base_pre = get_vocab_base_pre
+qwen.DFlashModel.set_gguf_parameters = set_gguf_parameters
+
+if "--outtype" not in sys.argv:
+    sys.argv += ["--outtype", "bf16"]
+sys.argv[0] = os.path.join(llama, "convert_hf_to_gguf.py")
+runpy.run_path(sys.argv[0], run_name="__main__")
