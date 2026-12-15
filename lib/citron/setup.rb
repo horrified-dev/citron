@@ -42,6 +42,10 @@ module Citron
     # two selector tables, which must be BF16.
     DFLASH2_WEIGHTS = %w[BF16 Q8_0 Q4_K Q5_K Q6_K].freeze
     DFLASH2_TABLES = %w[selector_predecessor.weight selector_successor.weight].freeze
+    # The precisions of the n-gram table that a model may borrow, the usual
+    # one first. Its rows are 128 values wide, so the K quantizations, whose
+    # blocks hold 256, cannot store it.
+    TABLE_TYPES = %w[Q8_0 BF16 Q5_1 IQ4_NL].freeze
     # What a download may raise when the network or the server fails.
     NETWORK = [SocketError, SystemCallError, IOError, Timeout::Error, OpenSSL::SSL::SSLError, Net::ProtocolError].freeze
 
@@ -166,23 +170,25 @@ module Citron
     end
 
     # The second shard holds the n-gram table, and comes first. Every
-    # quantization of the model can also read the Q8_0 table, so a model
-    # without a second shard borrows one, and one with a smaller table may
-    # use it: a file of its own with "engram" in its name, or the second
-    # shard of a neighbour. Copies of one table are listed once.
+    # quantization of the model can read the table at another precision too,
+    # so a model without a second shard borrows one, and any model may use
+    # another: a file of its own with "engram" in its name, or the second
+    # shard of a neighbour. Copies of one table are listed once, and the
+    # Q8_0 table, the usual one to share, before the others.
     def tables_for(path)
       own = path.sub(FIRST, SECOND)
       dir = File.dirname(path)
       files = [own] + Dir.glob(File.join(dir, '*engram*')).sort + Dir.glob(File.join(dir, "*#{SECOND}")).sort
       shapes = {}
-      files.uniq.select { |file| File.file?(file) }.filter_map do |file|
+      tables = files.uniq.select { |file| File.file?(file) }.filter_map do |file|
         tensor = GGUF.new(file).tensors['per_layer_token_embd.weight']
-        next unless tensor && (file == own || tensor.type == 'Q8_0')
+        next unless tensor && (file == own || TABLE_TYPES.include?(tensor.type))
         shapes[file] = [tensor.type, tensor.dims]
         Table.new(path: file, type: tensor.type, bytes: File.size(file), own: file == own)
       rescue StandardError
         nil
       end.uniq { |table| shapes[table.path] }
+      tables.sort_by.with_index { |table, at| [table.own ? 0 : 1, TABLE_TYPES.index(table.type) || TABLE_TYPES.size, at] }
     end
 
     def link(model)
@@ -821,9 +827,9 @@ module Citron
 
       def table(model)
         say
-        say 'Which n-gram table should it read? Every quantization of the model can read the Q8_0'
-        say 'table, which is the most exact one. A smaller table takes less disk and less of the'
-        say "memory that caches it."
+        say 'Which n-gram table should it read? Every quantization of the model can read the table'
+        say 'at any precision. BF16 is the exact one and Q8_0 very nearly so; a smaller table takes'
+        say 'less disk and less of the memory that caches it.'
         say
         options = model.tables.map { |table| format('%-52s %-6s %5.1f GiB', table.label, table.type, table.bytes.fdiv(1 << 30)) }
         default = model.tables.index { |table| table.path == @settings['table'] } || 0

@@ -1,0 +1,140 @@
+#!/usr/bin/env python3
+"""Make Qwen4's n-gram table ("engram") files from the safetensors checkpoint.
+
+  engram extract CHECKPOINT_DIR OUT.gguf    the table exactly as in the checkpoint (BF16, 41 GB)
+  engram quantize IN.gguf OUT.gguf TYPE     that file at Q8_0, Q5_1, Q5_0, Q4_1, Q4_0 or IQ4_NL
+
+The table has 128 values in a row, so only types with blocks of 32 values can hold
+it; the K quantizations (Q4_K, Q5_K, Q6_K), whose blocks hold 256, cannot. The files
+are what llama.cpp's --ple and Citron's CITRON_TABLE read: one tensor,
+per_layer_token_embd.weight, numbered as file 1 of 1.
+
+quantize runs ggml's own quantizers a chunk of rows at a time, so the table need not
+fit in memory. It loads them from GGML_LIB (a libggml-base.so of any llama.cpp
+build) or, by default, from the library that `rake native` built for Citron.
+"""
+import ctypes
+import json
+import os
+import struct
+import subprocess
+import sys
+from concurrent.futures import ThreadPoolExecutor
+
+WIDTH = 128
+TYPES = {"Q4_0": 2, "Q4_1": 3, "Q5_0": 6, "Q5_1": 7, "Q8_0": 8, "IQ4_NL": 20}
+BF16 = 30
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def header(type_code, rows):
+    text = lambda t: struct.pack("<Q", len(t)) + t
+    out = b"GGUF" + struct.pack("<IQQ", 3, 1, 3)
+    out += text(b"split.no") + struct.pack("<IH", 2, 0)
+    out += text(b"split.count") + struct.pack("<IH", 2, 1)
+    # The count that unsloth's engram files carry; no reader uses it.
+    out += text(b"split.tensors.count") + struct.pack("<Ii", 5, 882)
+    out += text(b"per_layer_token_embd.weight") + struct.pack("<IQQIQ", 2, WIDTH, rows, type_code, 0)
+    return out + b"\0" * (-len(out) % 32)
+
+
+def extract(source, target):
+    index = json.load(open(os.path.join(source, "model.safetensors.index.json")))["weight_map"]
+    shards = {}
+    for name, file in index.items():
+        if ".ngram_embedding.shard_" in name and name.endswith(".weight"):
+            shards[int(name.rpartition(".shard_")[2].partition(".")[0])] = (name, file)
+    if sorted(shards) != list(range(len(shards))) or not shards:
+        sys.exit("expected n-gram shards numbered from 0 in the checkpoint")
+    parts, rows = [], 0
+    for i in sorted(shards):
+        name, file = shards[i]
+        path = os.path.join(source, file)
+        with open(path, "rb") as f:
+            size = struct.unpack("<Q", f.read(8))[0]
+            info = json.loads(f.read(size))[name]
+        if info["dtype"] != "BF16" or info["shape"][1] != WIDTH:
+            sys.exit(f"{name} is {info['dtype']} {info['shape']}, expected BF16 rows of {WIDTH}")
+        begin, end = info["data_offsets"]
+        parts.append((path, 8 + size + begin, end - begin))
+        rows += info["shape"][0]
+    head = header(BF16, rows)
+    partial = target + ".partial"
+    with open(partial, "wb", buffering=0) as out:
+        out.write(head)
+        for path, offset, size in parts:
+            with open(path, "rb") as f:
+                done = 0
+                while done < size:
+                    done += os.copy_file_range(f.fileno(), out.fileno(), min(1 << 30, size - done), offset + done)
+        os.fsync(out.fileno())
+    if os.path.getsize(partial) != len(head) + rows * WIDTH * 2:
+        sys.exit("the table was not written whole")
+    os.rename(partial, target)
+    print(f"{target}: {rows} rows, {os.path.getsize(target)} bytes")
+
+
+def library():
+    path = os.environ.get("GGML_LIB")
+    if not path:
+        archive = os.path.join(ROOT, "build", "citron-native", "llama", "ggml", "src", "libggml-base.a")
+        path = os.path.join(ROOT, "build", "libggml-base-engram.so")
+        if not os.path.exists(path) or os.path.getmtime(path) < os.path.getmtime(archive):
+            subprocess.run(["c++", "-shared", "-fopenmp", "-o", path, "-Wl,--whole-archive", archive,
+                            "-Wl,--no-whole-archive", "-lm", "-lpthread"], check=True)
+    lib = ctypes.CDLL(path)
+    lib.ggml_row_size.restype = ctypes.c_size_t
+    lib.ggml_row_size.argtypes = [ctypes.c_int, ctypes.c_int64]
+    lib.ggml_bf16_to_fp32_row.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int64]
+    lib.ggml_quantize_init.argtypes = [ctypes.c_int]
+    lib.ggml_quantize_chunk.restype = ctypes.c_size_t
+    lib.ggml_quantize_chunk.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int64,
+                                        ctypes.c_int64, ctypes.c_int64, ctypes.c_void_p]
+    return lib
+
+
+def quantize(source, target, name):
+    if name not in TYPES:
+        sys.exit(f"{name} cannot hold rows of {WIDTH} values; choose one of {', '.join(TYPES)}")
+    rows = (os.path.getsize(source) - 192) // (WIDTH * 2)
+    with open(source, "rb") as f:
+        if f.read(192) != header(BF16, rows):
+            sys.exit(f"{source} is not a BF16 engram file")
+    lib = library()
+    kind = TYPES[name]
+    lib.ggml_quantize_init(kind)
+    row_bytes = lib.ggml_row_size(kind, WIDTH)
+    head = header(kind, rows)
+    partial = target + ".partial"
+    chunk = 1 << 14
+    fin = os.open(source, os.O_RDONLY)
+    fout = os.open(partial, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+    os.pwrite(fout, head, 0)
+
+    def work(first):
+        n = min(chunk, rows - first)
+        data = os.pread(fin, n * WIDTH * 2, 192 + first * WIDTH * 2)
+        if len(data) != n * WIDTH * 2:
+            raise IOError("short read")
+        values = (ctypes.c_float * (n * WIDTH))()
+        packed = ctypes.create_string_buffer(n * row_bytes)
+        lib.ggml_bf16_to_fp32_row(data, values, n * WIDTH)
+        if lib.ggml_quantize_chunk(kind, values, packed, 0, n, WIDTH, None) != n * row_bytes:
+            raise ValueError("unexpected size")
+        os.pwrite(fout, packed.raw, len(head) + first * row_bytes)
+
+    with ThreadPoolExecutor(os.cpu_count() or 4) as pool:
+        list(pool.map(work, range(0, rows, chunk)))
+    os.fsync(fout)
+    os.close(fout)
+    os.close(fin)
+    os.rename(partial, target)
+    print(f"{target}: {name}, {rows} rows, {os.path.getsize(target)} bytes")
+
+
+if len(sys.argv) == 4 and sys.argv[1] == "extract":
+    extract(sys.argv[2], sys.argv[3])
+elif len(sys.argv) == 5 and sys.argv[1] == "quantize":
+    quantize(sys.argv[2], sys.argv[3], sys.argv[4])
+else:
+    sys.exit(__doc__)

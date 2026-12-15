@@ -192,10 +192,16 @@ class SetupTest < Minitest::Test
       assert_equal %w[Model-Q4-00002-of-00002.gguf Model-engram-Q8_0.gguf_file], tables.map { |table| File.basename(table.path) }
       assert_equal [%w[IQ4_NL] + [true], %w[Q8_0] + [false]], tables.map { |table| [table.type, table.own] }
       assert_equal "the model's own", tables.first.label
-      # A model without a second shard borrows the Q8_0 table,
+      # A model without a second shard borrows a table, the Q8_0 one unless another is chosen,
       alone = File.join(dir, 'Model-IQ3-00001-of-00002.gguf')
       gguf(alone, 'token_embd.weight', 7)
-      assert_equal %w[Model-engram-Q8_0.gguf_file], Setup.tables_for(alone).map { |table| File.basename(table.path) }
+      assert_equal %w[Model-engram-Q8_0.gguf_file Model-Q4-00002-of-00002.gguf], Setup.tables_for(alone).map { |table| File.basename(table.path) }
+      # also when the folder holds the table at other precisions. A type that cannot hold it is left out.
+      gguf(File.join(dir, 'Model-engram-BF16.gguf_file'), 'per_layer_token_embd.weight', 30)
+      gguf(File.join(dir, 'Model-engram-Q5_1.gguf_file'), 'per_layer_token_embd.weight', 7)
+      gguf(File.join(dir, 'Model-engram-Q6_K.gguf_file'), 'per_layer_token_embd.weight', 14)
+      assert_equal %w[Q8_0 BF16 Q5_1 IQ4_NL], Setup.tables_for(alone).map(&:type)
+      assert_equal %w[IQ4_NL Q8_0 BF16 Q5_1], Setup.tables_for(first).map(&:type)
       # and for llama.cpp a neighbour's second shard: the file that is not numbered as one will not do.
       assert_equal 'Model-Q4-00002-of-00002.gguf', File.basename(Setup.shard_for(alone))
       assert_equal 'Model-Q4-00002-of-00002.gguf', File.basename(Setup.shard_for(first))

@@ -35,6 +35,8 @@ Citron also supports [Unsloth's UD-IQ4_XS or UD-Q4_K_M files](https://huggingfac
 
 Set `model` to the path of the first shard. Citron finds the second shard in the same directory. `CITRON_TABLE=/path/to/file.gguf` makes it read the n-gram table from another file instead, such as the Q8_0 table beside a model that ships a smaller one; the second shard must still be there, because llama.cpp, which reads the vocabulary, opens it.
 
+`diagnostics/engram` makes such table files from the safetensors checkpoint: `diagnostics/engram extract CHECKPOINT_DIR table-BF16.gguf` writes the table exactly as it is there (41 GB), and `diagnostics/engram quantize table-BF16.gguf table-Q5_1.gguf Q5_1` writes it at Q8_0, Q5_1 or IQ4_NL with ggml's quantizers, a chunk of rows at a time. Its Q8_0 and IQ4_NL tables are, byte for byte, the ones that unsloth's quantizations carry. The table's rows are 128 values wide, so the K quantizations, whose blocks hold 256 values, cannot store it; that is why the Q6_K models carry the Q8_0 table.
+
 ```sh
 model=/path/to/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf
 ```
@@ -106,7 +108,7 @@ Download Jason Titus’s [three-pass adapter](https://huggingface.co/sliderforth
 
 `./setup.sh` leads through six pages and writes a run script for this machine, such as `run_qwen4_35b_a3b_ud_iq3_xxs.sh`:
 
-1. **Model.** The Qwen4 GGUFs in `models/`, in the folders its links point to, and in the folders that `CITRON_MODELS` lists (separated by colons). A model's second shard is its n-gram table. Every quantization can also read the Q8_0 table, so a model whose own table is smaller lets you choose between the two, and the run script then sets `CITRON_TABLE`. The Q8_0 table may be the second shard of a neighbour or a file of its own with `engram` in its name. A model without a second shard borrows a neighbour's through links in `models/`.
+1. **Model.** The Qwen4 GGUFs in `models/`, in the folders its links point to, and in the folders that `CITRON_MODELS` lists (separated by colons). A model's second shard is its n-gram table. Every quantization can also read the table at another precision (Q8_0, BF16, Q5_1 or IQ4_NL), so when the model's folder holds more than one you choose, and the run script then sets `CITRON_TABLE`. Such a table may be the second shard of a neighbour or a file of its own with `engram` in its name. A model without a second shard borrows a neighbour's through links in `models/`.
 2. **Context size**, from 131K tokens to the model's limit.
 3. **Images**: off, or a vision projector with its encoder on the CPU or on the GPU.
 4. **Drafter calibration.** Setup keeps the drafters in `draft/`. Those that are not there yet (the DFlash2 drafter and the MTP block in two sizes, 3.5 GiB together) come from [a repository on the Hugging Face Hub](https://huggingface.co/pinkpink96/Qwen4-35B-A3B-MTP-DFlash2-GGUF); a download that stops is continued by the next run, and each file is checked against its SHA-256. Each usable drafter file in `draft/`, in `exp/` or beside the model, and no drafter, then serves the same three requests with the settings so far, and the fastest is proposed. Allow about half a minute for each.
