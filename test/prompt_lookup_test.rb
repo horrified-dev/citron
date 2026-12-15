@@ -83,4 +83,68 @@ class PromptLookupTest < Minitest::Test
     assert_equal (5..11).to_a, lookup.propose(7)
     assert_equal [6,42,42], [lookup.rounds,lookup.proposed,lookup.accepted]
   end
+
+  # A reply that goes over a passage of sixty tokens again, sixteen in.
+  def copying
+    passage = (100...160).to_a
+    Lookup.new(passage+[1,2,3]+passage.first(16))
+  end
+
+  # A long match is timed at the usual width, then wide, and from then on
+  # drafts at the width that is expected to emit more tokens a second.
+  def test_a_long_match_drafts_wide_once_both_widths_are_timed
+    lookup = copying
+    assert_equal (116...123).to_a, lookup.propose(7,wide:15)
+    lookup.observe(7,7,0.020)
+    assert_equal (116...131).to_a, lookup.propose(7,wide:15)
+    lookup.observe(15,15,0.032)
+    assert_equal 1, lookup.wide_rounds
+    # Sixteen tokens in 32 ms against eight in 20.
+    3.times do
+      assert_equal 15, lookup.propose(7,wide:15).size
+      lookup.observe(15,15,0.032)
+    end
+    assert_equal 4, lookup.wide_rounds
+  end
+
+  def test_a_wide_round_that_takes_twice_as_long_does_not_pay
+    lookup = copying
+    lookup.propose(7,wide:15)
+    lookup.observe(7,7,0.020)
+    lookup.propose(7,wide:15)
+    lookup.observe(15,15,0.045)
+    assert_equal 7, lookup.propose(7,wide:15).size
+  end
+
+  # Both widths copy from the same passages: once their tokens are refused,
+  # the longer round is the one that loses more.
+  def test_refused_copies_narrow_the_draft
+    lookup = copying
+    lookup.propose(7,wide:15)
+    lookup.observe(7,7,0.020)
+    lookup.propose(7,wide:15)
+    lookup.observe(15,15,0.032)
+    widths = 6.times.map do
+      ids = lookup.propose(7,wide:15)
+      lookup.observe(1,ids.size,ids.size == 15 ? 0.032 : 0.020)
+      ids.size
+    end
+    assert_equal 15, widths.first
+    assert_equal 7, widths.last
+    assert_equal widths.sort.reverse, widths
+  end
+
+  def test_a_passage_that_ends_sooner_is_drafted_at_the_usual_width
+    passage = (100...130).to_a
+    lookup = Lookup.new(passage+[1,2,3]+passage.first(16)) { |id| id == 1 }
+    lookup.propose(7,wide:15)
+    lookup.observe(7,7,0.020)
+    # Fourteen tokens remain before one that no draft may hold.
+    assert_equal (116...123).to_a, lookup.propose(7,wide:15)
+    # A match of fewer than twelve tokens is not long.
+    lookup = Lookup.new((100...160).to_a+[1,2,3]+(100...108).to_a)
+    lookup.propose(7,wide:15)
+    lookup.observe(7,7,0.020)
+    assert_equal 7, lookup.propose(7,wide:15).size
+  end
 end

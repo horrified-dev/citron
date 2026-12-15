@@ -102,7 +102,18 @@ Measured on a Radeon RX 9060 XT serving the UD-IQ3_XXS model with a 262,144-toke
 
 With either drafter, Citron also drafts from the conversation itself. When the end of the reply repeats an earlier passage (an edit of code that the prompt holds, a quotation), the tokens that followed that passage are proposed as they stand, and the drafter sits the round out. The target checks them as it checks any draft, so the output keeps its distribution. A copy is not always the better draft, so matches are sorted by their length into three classes, and a class drafts only while its rounds emit tokens no slower than the drafter's own.
 
-The drafters copy well themselves, and a round checks at most eight tokens either way, so what the lookup saves is mostly the drafter's time. On a 9060 XT with Q4_K_M and the MTP drafter, rewriting a 1,845-token file with one identifier renamed ran at 158 tokens per second instead of 139, and at 206 instead of 180 when asked again; with DFlash2 a similar rewrite ran at 187 instead of 176. Replies that copy nothing are unaffected. `CITRON_PROMPT_LOOKUP=off` leaves every round to the drafter.
+A drafter's round checks at most eight tokens. A copied passage is cheap to propose at any length, so a match of twelve tokens or more that goes on for fifteen is checked sixteen rows wide: the rows share one pass over the dense weights, where two rounds of eight would each make one. Such a round takes about 1.65 times as long as one of eight rows on a 9060 XT (1.8 times with Q4_K_M, whose experts are partly in system memory), so the lookup times both widths and drafts at the one that is expected to emit more tokens a second, given how often its copies have been accepted.
+
+On a 9060 XT, rewriting a 1,897-token file with one identifier renamed, and rewriting it once more, ran at these tokens per second:
+
+| Model and drafter | Request | No lookup | Eight rows | Sixteen rows |
+|---|---|---:|---:|---:|
+| Q4_K_M, MTP | Rewrite | 140 | 159 | 178 |
+| Q4_K_M, MTP | Again | 180 | 226 | 258 |
+| GSQ-RCO-IQ3_S, DFlash2 | Rewrite | 269 | 293 | 331 |
+| GSQ-RCO-IQ3_S, DFlash2 | Again | 302 | 330 | 379 |
+
+Replies that copy nothing are unaffected. `CITRON_PROMPT_LOOKUP=off` leaves every round to the drafter, and `CITRON_PROMPT_LOOKUP=narrow` keeps the lookup to eight rows.
 
 ### Optional three-pass adapter
 

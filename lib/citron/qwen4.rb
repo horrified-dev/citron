@@ -227,7 +227,8 @@ module Citron
     end
 
     # Selection for decode and target verification (qwen4_select.comp).
-    SELECT_ROWS = 8
+    # The most rows of a verification, for which the row kernels keep scratch.
+    SELECT_ROWS = 16
     SELECT_SCORE_GROUPS = 256
     def select_scratch_words(blocks) = 264 + 3*((blocks+255)/256) + 2*2048
 
@@ -471,7 +472,7 @@ module Citron
     end
 
     def prompt_operations
-      return short_operations if @batch<=8 && !@split_ffn
+      return short_operations if (@batch<=8 || verify_rows?) && !@split_ffn
       return @cache_only_prompt if @cache_only_prompt && !@saving_prefix
       super
     end
@@ -936,7 +937,7 @@ module Citron
     end
 
     # Target verification widths reuse the fused decode kernels row by row.
-    def verify_rows? = @saving_prefix && @batch.between?(2,8)
+    def verify_rows? = @saving_prefix && (@batch.between?(2,8) || @batch == SELECT_ROWS)
 
     def short_operations(scalar: false)
       return apply_row_units(@dispatches, 1) if scalar
@@ -976,7 +977,7 @@ module Citron
       router, shared_router = fetch.call('gate_inp').first, fetch.call('gate_inp_shexp').first
       injection_stride = @strides.fetch(injection)
       row_unit(first_op, last_op, tails: true) do |_stride, rows|
-        @ffn_scratch ||= [257,8,8,10*@emb/32,9*16*10].map { |words| reserve(8*words) }
+        @ffn_scratch ||= [257,8,8,10*@emb/32,9*16*10].map { |words| reserve(SELECT_ROWS*words) }
         logits,ids,routing,input_q,hidden_q = @ffn_scratch
         # A graph that reports its routing keeps the expert IDs of each layer.
         ids = routing_ids(layer) if @usage_ids
@@ -987,8 +988,20 @@ module Citron
         stages = [verify ? [prompt_kernel('qwen4_ffn_verify_input',[0,0]),257+@emb/32,route+[rows],(rows+3)/4] :
                            [prompt_kernel('qwen4_ffn_input'),257+@emb/64,route]]
         if verify && rows >= 4
-          stages << [prompt_kernel('qwen4_ffn_plan'),1,[logits,ids,routing,rows],1]
-          stages << [prompt_kernel('qwen4_ffn_reuse_gate',[gf,sgf]),16*9,gates]
+          # The plan shares a decoded expert among up to eight rows, so wider
+          # verification plans and gates each eight rows by themselves.
+          halves = (0...rows).step(8).map { |first| [first,[8,rows-first].min] }
+          halves.each do |first,count|
+            stages << [prompt_kernel('qwen4_ffn_plan'),1,[logits+257*first,ids+8*first,routing+8*first,count],1]
+          end
+          halves.each do |first,count|
+            shifted = gates.dup
+            shifted[0] += first*10*@emb/32
+            shifted[1] += first*9*16*10
+            shifted[2] += 8*first
+            shifted[11] += 257*first
+            stages << [prompt_kernel('qwen4_ffn_reuse_gate',[gf,sgf]),16*9,shifted,count]
+          end
           stages << [prompt_kernel('qwen4_ffn_verify_down',[df,sdf]),@emb/8,out]
         else
           stages << [prompt_kernel('qwen4_ffn_gate',[gf,sgf]),16*9,gates]
@@ -1026,11 +1039,16 @@ module Citron
             [[0, conv_op[1], conv_op[2]], [prompt_kernel('qwen4_delta_scalar'), delta_op[1]/16, delta_op[2]]]
           else
             conv_saved = prefix_state(history)
-            input = [qkvz,filter,history,inputs,conv_saved,rows,alpha,beta_alpha,dt_bias,ssm_a,coefficients,
-                     kh,vh,eps,stride.(qkvz),stride.(conv_saved)]
+            # qwen4_delta_input takes up to eight rows and leaves the history
+            # as it stands after them, from which the next eight continue.
+            stages = (0...rows).step(8).map do |first|
+              input = [qkvz+first*stride.(qkvz),filter,history,inputs+first*channels,conv_saved+first*stride.(conv_saved),
+                       [8,rows-first].min,alpha+first*2*vh,beta_alpha+first*2*vh,dt_bias,ssm_a,coefficients+first*4*vh,
+                       kh,vh,eps,stride.(qkvz),stride.(conv_saved)]
+              [prompt_kernel('qwen4_delta_input'),kh+vh*width/256,input,1]
+            end
             update = [inputs,coefficients,delta_state,core,kh,vh,rows,@position]
-            [[prompt_kernel('qwen4_delta_input'),kh+vh*width/256,input,1],
-             [prompt_kernel('qwen4_verify_delta'),delta_op[1]/2,update,1]]
+            stages << [prompt_kernel('qwen4_verify_delta'),delta_op[1]/2,update,1]
           end
         end
       end

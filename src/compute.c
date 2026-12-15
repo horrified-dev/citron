@@ -5,7 +5,7 @@
 #include <string.h>
 
 #define MAX_TIMESTAMPS 8192
-#define EXTRA_COMMANDS 31
+#define EXTRA_COMMANDS 47
 #define UPLOAD_MARGIN (256u << 20)
 
 typedef struct { uint64_t device; uint32_t bytes, host; } TransferSpan;
@@ -454,8 +454,9 @@ int citron_create(Compute **out, uint32_t bytes, const uint32_t *code, size_t le
     if (width) {
         // Match Qwen4VerifierGraph::WIDTH_MODES for the recorded windows.
         static const uint8_t modes[] = {2,16,3,17,18,19,4};
-        if (width[0] < '2' || width[0] > '8' || width[1]) { rc = VK_ERROR_INITIALIZATION_FAILED; goto fail; }
-        c->profile_mode = modes[width[0] - '2'];
+        if (!strcmp(width, "16")) c->profile_mode = 41;
+        else if (width[0] < '2' || width[0] > '8' || width[1]) { rc = VK_ERROR_INITIALIZATION_FAILED; goto fail; }
+        else c->profile_mode = modes[width[0] - '2'];
     }
     c->timestamp_ns = timestamps ? props.limits.timestampPeriod : 0;
     if (timestamps && (profile_decode || getenv("CITRON_PROFILE") || c->profile_mode)) {
@@ -1142,7 +1143,8 @@ int citron_run_draft(Compute *c, uint32_t inject_mode) {
 // Prefix restoration is optional and belongs to the next target read. The
 // selected experts themselves are discovered entirely inside the FFN shaders.
 int citron_run_target(Compute **groups, uint32_t count, int head, uint32_t mode, int restore, int checkpoint) {
-    if (count < 2 || restore < -1 || (restore > 13 && restore != 24)) return VK_ERROR_INITIALIZATION_FAILED;
+    // The commits of one to seven rows, of eight, and of nine to sixteen.
+    if (count < 2 || restore < -1 || (restore > 13 && restore != 24 && (restore < 33 || restore > 40))) return VK_ERROR_INITIALIZATION_FAILED;
     uint32_t steps[6], n = 0, trunk = count-1;
     if (restore >= 0) { steps[2*n] = trunk; steps[2*n+1] = (uint32_t)restore; ++n; }
     if (checkpoint) { steps[2*n] = trunk; steps[2*n+1] = 5; ++n; }

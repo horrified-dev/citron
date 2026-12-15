@@ -4,15 +4,21 @@ require_relative 'vision'
 module Citron
   # All widths share a single set of weights, KV caches and recurrent state.
   class Qwen4VerifierGraph < Qwen4PromptGraph
-    WIDTH_MODES = {1=>0, 2=>2, 3=>16, 4=>3, 5=>17, 6=>18, 7=>19, 8=>4}.freeze
+    # The widest verification checks a passage that the reply copies from the
+    # conversation (PromptLookup): sixteen rows share one pass over the dense
+    # weights, which two rounds of eight would each make.
+    WIDE = 16
+    WIDTH_MODES = {1=>0, 2=>2, 3=>16, 4=>3, 5=>17, 6=>18, 7=>19, 8=>4, WIDE=>41}.freeze
     SAVE = 5
     RESTORE = 6
     # Commit of 1 to 8 accepted verification rows.
-    COMMIT_MODES = {1=>7, 2=>8, 3=>9, 4=>10, 5=>11, 6=>12, 7=>13, 8=>24}.freeze
+    COMMIT_MODES = {1=>7, 2=>8, 3=>9, 4=>10, 5=>11, 6=>12, 7=>13, 8=>24}.merge((9..WIDE).to_h { |rows| [rows,24+rows] }).freeze
     PROMPT_FEATURES = 15
     TAIL_WIDTH = 32
     STATE_OPERANDS = {1=>3,28=>5,29=>2}.freeze
     attr_reader :raw_logits, :vocab_size, :tap
+    # The widths that this graph can verify.
+    def verification_widths = [1,*@verify.keys].sort
     # Set it before the graph runs to have decode and verification steps
     # return the experts that each layer routed to (ExpertOffload::Following).
     attr_accessor :report_routing
@@ -27,11 +33,12 @@ module Citron
       @copies = @zero.map { |src,words| [src,reserve(words),words] }
     end
 
-    # The eight experts of up to eight rows, for each layer. One block holds
-    # the layers of the graph, so that a step returns them in one transfer.
+    # The eight experts of each verification row, for each layer. One block
+    # holds the layers of the graph, so that a step returns them in one transfer.
+    ROUTING_WORDS = 8*WIDE
     def routing_ids(layer)
-      @usage_block ||= reserve(64*@usage_layers.size)
-      @usage_ids[layer] ||= @usage_block+64*@usage_layers.index(layer)
+      @usage_block ||= reserve(ROUTING_WORDS*@usage_layers.size)
+      @usage_ids[layer] ||= @usage_block+ROUTING_WORDS*@usage_layers.index(layer)
     end
 
     # How many rows of a prompt batch routed to each expert of a layer, which
@@ -44,7 +51,7 @@ module Citron
     # For each layer, the addresses of its expert IDs and of its counts.
     def routing_layout
       @usage_layers.each_with_index.map do |layer,i|
-        [layer, (@usage_block+64*i if @usage_block), (@usage_counts+256*i if @usage_counts)]
+        [layer, (@usage_block+ROUTING_WORDS*i if @usage_block), (@usage_counts+256*i if @usage_counts)]
       end
     end
 
@@ -84,13 +91,15 @@ module Citron
     def state(words, rows: true)
       live = super(words)
       return live unless rows
-      saved = reserve(8*words)
+      saved = reserve(WIDE*words)
       @prefix_states[live] = saved
       @strides[saved] = words
       live
     end
 
     def recurrent_state(words) = state(words, rows: false)
+    # A verification merges the attention of all of its rows at once.
+    def attention_rows = WIDE
     def recurrent_inputs(words) = reserve(words)
 
     def recurrent_commit(inputs, coefficients, state, kh, vh)
@@ -148,7 +157,7 @@ module Citron
       ranges << [@tap,@emb*@batch] if @tap && !@device_features
       ranges << [@raw_logits,@vocab_size] if @raw_logits
       if @report_routing
-        ranges << [@usage_block,64*@usage_layers.size] if @usage_block
+        ranges << [@usage_block,ROUTING_WORDS*@usage_layers.size] if @usage_block
         ranges << [@usage_counts,256*@usage_layers.size] if @usage_counts
       end
       ranges
@@ -157,8 +166,9 @@ module Citron
     def record_aux_outputs(ctx,width)
       if @report_routing
         # Decode and verification rows return IDs; a prompt batch, counts.
-        Compute.output(ctx,@usage_block*4,256*@usage_layers.size) if @usage_block && width <= 8
-        Compute.output(ctx,@usage_counts*4,1024*@usage_layers.size) if @usage_counts && width > 8
+        rows = width <= 8 || @verification_width
+        Compute.output(ctx,@usage_block*4,ROUTING_WORDS*4*@usage_layers.size) if @usage_block && rows
+        Compute.output(ctx,@usage_counts*4,1024*@usage_layers.size) if @usage_counts && !rows
       end
       if @tap_source
         rows = [width,2048].min
@@ -184,7 +194,7 @@ module Citron
       @saving_prefix = true
       @param_prefixes = {}
       WIDTH_MODES.keys.reverse_each do |width|
-        next if width == 1
+        next if width == 1 || width > max_batch
         @batch = width
         @expert_order = nil
         if width == max_batch && @zero.empty?
@@ -242,7 +252,8 @@ module Citron
         Compute.output(ctx,@tap*4,@batch*@emb*4) if @tap
         Compute.check(Compute.finish(ctx))
       end
-      [[SAVE,nil],[RESTORE,nil],*COMMIT_MODES.map(&:reverse)].each do |mode,rows|
+      commits = COMMIT_MODES.select { |rows,_| rows <= @verify.keys.max }
+      [[SAVE,nil],[RESTORE,nil],*commits.map(&:reverse)].each do |mode,rows|
         Compute.check(Compute.begin_extra(ctx,mode-2))
         regions = @copies.filter_map do |live,saved,words|
           if mode == SAVE
@@ -288,7 +299,7 @@ module Citron
           groups << Qwen4.new(model,[],capacity,logits:true,langfix:langfix,candidates:candidates,sampling:sampling,runtime_penalties:runtime_sampling)
         else
           groups = Qwen4VerifierGraph.groups(model,0...layers,capacity,batch,taps:taps,looped:looped,device_features:device_features,**options)
-          groups << Qwen4VerifierGraph.new(model,[],capacity,batch:8,logits:true,langfix:langfix,candidates:candidates,sampling:sampling,runtime_penalties:runtime_sampling)
+          groups << Qwen4VerifierGraph.new(model,[],capacity,batch:Qwen4VerifierGraph::WIDE,logits:true,langfix:langfix,candidates:candidates,sampling:sampling,runtime_penalties:runtime_sampling)
         end
         extra = companion_bytes
         if mtp
@@ -486,10 +497,19 @@ module Citron
       count.times.map { |i| layers.map { |data| data.byteslice(i*8192,8192) }.join }.join
     end
 
+    # The numbers of rows that one verification can check: those that every
+    # group, the head and the MTP block have a schedule for.
+    def verification_widths
+      graphs = @active.map(&:first)
+      graphs << @mtp.first if @mtp
+      graphs.map { |graph| graph.respond_to?(:verification_widths) ? graph.verification_widths : [1] }.reduce(:&)
+    end
+
     # Rows describe the distribution AFTER each input (anchor first). Keep
     # the sampled replacement or bonus pending as the next round's anchor.
     def verify(ids, minimum_keep: 0)
       raise 'pending verification' if @pending
+      raise ArgumentError, "no verification of #{ids.size} rows" unless verification_widths.include?(ids.size)
       mode = Qwen4VerifierGraph::WIDTH_MODES.fetch(ids.size)
       raise RangeError, 'verification exceeds context' if @position+ids.size > @capacity
       raise RangeError, 'invalid minimum prefix' unless minimum_keep.between?(0,ids.size)

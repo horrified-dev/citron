@@ -256,7 +256,7 @@ module Citron
           if rounds>0
             warn "adaptive window: #{adaptive.shortened} shorter, #{adaptive.lengthened} longer than confidence cutoff" if adaptive
             warn "%d rounds, %d/%d accepted, %.3f emitted tokens/round" % [rounds,accepted,proposed,(emitted-1).to_f/rounds]
-            warn "%d of the rounds drafted from the conversation, %d/%d accepted" % [lookup.rounds,lookup.accepted,lookup.proposed] if lookup
+            warn "%d of the rounds drafted from the conversation, %d of them wide, %d/%d accepted" % [lookup.rounds,lookup.wide_rounds,lookup.accepted,lookup.proposed] if lookup
             elapsed.each { |name,time| warn "%.3f ms/round %s" % [time*1000/rounds,name] }
           end
         end

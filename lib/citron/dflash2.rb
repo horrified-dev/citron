@@ -74,6 +74,8 @@ module Citron
         emitted += 1
         emitted<limit
       end
+      # A passage that the reply copies may fill the widest verification.
+      wide = v.respond_to?(:verification_widths) ? v.verification_widths.max : width
       live = emit.call(anchor)
       while live
         sampling = sampling.after_token(anchor)
@@ -87,7 +89,7 @@ module Citron
         end
         t = Process.clock_gettime(Process::CLOCK_MONOTONIC)
         round_start = t
-        copied = lookup&.propose(width-1)
+        copied = lookup&.propose(width-1,wide:(wide-1 if wide > width && pos+wide <= capacity))
         proposals = if copied
                       # The drafter sits this round out. What the last one
                       # left for it to consume must not wait for the next.

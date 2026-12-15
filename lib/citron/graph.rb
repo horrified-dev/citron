@@ -349,6 +349,9 @@ module Citron
       y
     end
 
+    # The fewest rows whose attention partials the workspace must hold at once.
+    def attention_rows = 1
+
     def matrix(name, x)
       fused_projection(x, weight(name + '.weight'))
     end
@@ -398,7 +401,7 @@ module Citron
       # Reuse the partials after each tile-and-merge pair. Long contexts can
       # shrink the attention batch without shrinking the matrix multiply batch.
       stride = heads * tiles * (dim + 2)
-      slots = (32 * 1024**2 / (stride * 4)).clamp(1, @batch)
+      slots = (32 * 1024**2 / (stride * 4)).clamp([attention_rows,@batch].min, @batch)
       matrix_prompt = selected.zero? && dim == 256 && @batch % 16 == 0 && @capacity >= 1024
       partial = attention_workspace(stride,slots)
       @strides[partial] = stride
