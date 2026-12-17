@@ -45,7 +45,7 @@ parser = OptionParser.new do |opts|
   opts.separator ''
   opts.separator 'Generation settings (request defaults with --listen)'
   opts.on('--max-output-tokens N', Integer, 'Output token cap (default remaining context)') { |n| limit = n }
-  opts.on('--seed N', Integer, 'Sampling seed (default 1, or 42 with --draft)') { |v| request_defaults[:seed] = v }
+  opts.on('--seed N', Integer, 'Sampling seed (default 1, or 42 with --draft; a server draws one for each request)') { |v| request_defaults[:seed] = v }
   opts.on('--reasoning LEVEL', Citron::Sampling::EFFORTS, "Qwen4 effort: off, low, high, xhigh (default #{Citron::Sampling::DEFAULT_EFFORT})") { |v| request_defaults[:reasoning] = v }
   opts.on('--temperature N', Float, 'Sampling temperature (default 1.0, or 0.7 with reasoning off; 0 for greedy)') { |v| request_defaults[:temperature] = v }
   opts.on('--reasoning-temperature N', Float, 'Temperature during reasoning (defaults to --temperature)') { |v| request_defaults[:reasoning_temperature] = v }

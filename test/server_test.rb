@@ -51,6 +51,26 @@ class ServerTest < Minitest::Test
     [res.status,res.body]
   end
 
+  def test_a_request_without_a_seed_gets_one_of_its_own
+    @server.instance_variable_set(:@seed, nil)
+    messages = [{role: 'user', content: 'Hi'}]
+    drawn = []
+    [{}, {}, {seed: nil}, {seed: -1}].each do |params|
+      status, = request({messages: messages}.merge(params), pieces: ['hello']) { |_, seed, _| drawn << seed }
+      assert_equal 200, status
+    end
+    assert_equal 4, drawn.uniq.size
+    assert(drawn.all? { |seed| seed.between?(0, (1 << 32) - 1) })
+
+    # A seed that the request names is the one used, and so is the server's.
+    request({messages: messages, seed: 7}, pieces: ['hello']) { |_, seed, _| assert_equal 7, seed }
+    @server.instance_variable_set(:@seed, 23)
+    request({messages: messages}, pieces: ['hello']) { |_, seed, _| assert_equal 23, seed }
+    request({messages: messages, seed: -1}, pieces: ['hello']) { |_, seed, _| refute_equal 23, seed }
+    status, = request({messages: messages, seed: 'x'}, pieces: ['hello'])
+    assert_equal 400, status
+  end
+
   def test_request_overrides_server_defaults_for_one_turn
     @server.instance_variable_set(:@reasoning, 'low')
     @server.instance_variable_set(:@sampling_options, {temperature: 0.6, min_p: 0.1})

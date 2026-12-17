@@ -72,6 +72,8 @@ module Citron
 
     UI_DIRS = %w[deps/llama.cpp/ui/apps/chat/dist build/citron-ui/dist].map { |p| File.expand_path("../../#{p}", __dir__) }.freeze
     SAMPLE_FIELDS = %w[temperature reasoning_temperature top_k top_p min_p presence_penalty repetition_penalty].freeze
+    # The seed that asks for a new one with each request, as in llama.cpp.
+    RANDOM_SEED = -1
 
     def self.listen(path, host: '127.0.0.1', port: 8080, **options)
       ui = UI_DIRS.find { |dir| File.file?(File.join(dir, 'index.html')) }
@@ -87,7 +89,7 @@ module Citron
     end
 
     def initialize(path, context_size:, draft: nil, looped: nil, langfix: false, gpu_index: nil, cache_sessions: 4, cache_ram: 8192, cache_file: nil, mmproj: nil, mmproj_gpu: false,
-                   reasoning: Sampling::DEFAULT_EFFORT, preserve_thinking: true, seed: draft ? 42 : 1, max_output_tokens: nil, **sampling_options)
+                   reasoning: Sampling::DEFAULT_EFFORT, preserve_thinking: true, seed: nil, max_output_tokens: nil, **sampling_options)
       @reasoning, @seed, @max_output_tokens = reasoning, seed, max_output_tokens
       @preserve_thinking = preserve_thinking
       @sampling_options = sampling_options
@@ -173,7 +175,7 @@ module Citron
        modalities: {vision: !!@vision, audio: false, video: false},
        chat_template: @model.metadata['tokenizer.chat_template'],
        chat_template_caps: {reasoning_effort_levels: Sampling::EFFORTS},
-       default_generation_settings: {n_ctx: @capacity, params: {reasoning_effort: @reasoning, seed: @seed,
+       default_generation_settings: {n_ctx: @capacity, params: {reasoning_effort: @reasoning, seed: @seed || RANDOM_SEED,
          n_predict: @max_output_tokens || -1, temperature: @defaults.temperature, reasoning_temperature: @defaults.reasoning_temperature,
          top_k: @defaults.top_k, top_p: @defaults.top_p, min_p: @defaults.min_p,
          presence_penalty: @defaults.presence_penalty, repeat_penalty: @defaults.repetition_penalty}}}
@@ -236,8 +238,12 @@ module Citron
       limit = room if limit == -1 && !data.key?('max_completion_tokens')
       raise ArgumentError, 'expected a positive integer token limit' unless pre_encode || (limit.is_a?(Integer) && limit.positive?)
       limit = [room, limit].min
-      seed = data.fetch('seed', @seed)
-      raise ArgumentError, 'seed must be an integer' unless seed.is_a?(Integer)
+      # A request that names no seed gets one of its own, so that the same
+      # prompt is answered anew each time. --seed pins it for every request.
+      seed = data['seed']
+      seed = @seed if seed.nil?
+      raise ArgumentError, 'seed must be an integer' unless seed.nil? || seed.is_a?(Integer)
+      seed = SecureRandom.random_number(1 << 32) if seed.nil? || seed == RANDOM_SEED
       stops = data['stop'] || []
       stops = [stops] if stops.is_a?(String)
       raise ArgumentError, 'stop expects up to four nonempty strings' unless stops.is_a?(Array) && stops.size <= 4 && stops.all? { |s| s.is_a?(String) && !s.empty? }
@@ -255,9 +261,9 @@ module Citron
         @slot.synchronize do
           reason, usage = run_completion(timings, ids, limit, seed, sampling, stops, conversation, chat && effort != 'off', reuse, cache_key, marks, &emit)
           stats = timings.to_h
-          warn format("citron %s: prefill %d tokens (%.2f tok/s), %d cached; decode %d tokens (%.2f tok/s)",
+          warn format("citron %s: prefill %d tokens (%.2f tok/s), %d cached; decode %d tokens (%.2f tok/s); seed %d",
                       base[:id], stats[:prompt_n], stats[:prompt_per_second], stats[:cache_n],
-                      stats[:predicted_n], stats[:predicted_per_second])
+                      stats[:predicted_n], stats[:predicted_per_second], seed)
           [reason, usage, stats]
         end
       end

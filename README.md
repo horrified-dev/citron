@@ -150,6 +150,8 @@ To listen on another port, use `--listen 9000`. A port alone binds to loopback. 
 
 Reasoning defaults to `high`. Use `--reasoning off|low|high|xhigh` to change it. Both decoders use the [sampling defaults recommended by Unsloth](https://unsloth.ai/docs/jp/moderu/qwen4), including temperature 1.0 with reasoning on and 0.7 with reasoning off. See `bin/citron --help` for all options.
 
+The server draws a new seed for each request, so the same prompt is answered differently each time; the seed is in the line the server prints for the request. A request repeats an answer by sending that `seed`, and `--seed N` pins one for every request that names none. A `seed` of -1 asks for a new one.
+
 A request may set its own temperature, top-k, top-p, penalties and reasoning effort, and the loaded model serves all of them: its output stage always ranks the 64 likeliest tokens and reads the two penalties with each request, so a change of settings does not load the model again. For the same reason the server splits every prompt into batches the same way, whichever request came first.
 
 ### Cached Conversations
