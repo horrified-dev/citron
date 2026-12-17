@@ -28,7 +28,9 @@ class ServerTest < Minitest::Test
   def request(data, path = '/v1/chat/completions', pieces: [])
     res = Response.new(200)
     req = Request.new(path, 'POST', JSON.generate(data))
-    Citron::Vocab.stub(:tokens,[11,12]) do
+    # The whole prompt is two tokens, whatever pieces it is tokenized in.
+    pieces_seen = 0
+    Citron::Vocab.stub(:tokens, ->(*) { (pieces_seen += 1) == 1 ? [11,12] : [] }) do
       Citron::Vocab.stub(:piece, ->(_,i) { pieces.fetch(i) }) do
         generate = lambda do |ids, limit, timings:, sampling:, seed:, **, &emit|
           yield sampling, seed, limit if block_given?

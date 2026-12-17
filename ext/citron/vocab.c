@@ -45,16 +45,21 @@ static VALUE vocab_close(VALUE self, VALUE value) {
     return Qnil;
 }
 
-static VALUE tokens(VALUE self, VALUE model, VALUE text) {
+// tokens(model, text, special = true). Without `special`, the names of
+// control tokens in the text are tokenized as the plain text they are.
+static VALUE tokens(int argc, VALUE *argv, VALUE self) {
+    VALUE model, text, special;
+    rb_scan_args(argc, argv, "21", &model, &text, &special);
+    bool parse_special = NIL_P(special) || RTEST(special);
     const struct llama_vocab *v = vocabulary(model);
     StringValue(text);
     long length = RSTRING_LEN(text);
     if (length > INT32_MAX) rb_raise(rb_eRangeError, "prompt too long");
-    int n = -llama_tokenize(v, RSTRING_PTR(text), length, NULL, 0, true, true);
+    int n = -llama_tokenize(v, RSTRING_PTR(text), length, NULL, 0, parse_special, parse_special);
     if (n <= 0) rb_raise(rb_eArgError, "empty prompt");
     VALUE storage;
     llama_token *ids = RB_ALLOCV_N(llama_token, storage, n);
-    if (llama_tokenize(v, RSTRING_PTR(text), length, ids, n, true, true) != n)
+    if (llama_tokenize(v, RSTRING_PTR(text), length, ids, n, parse_special, parse_special) != n)
         rb_raise(rb_eRuntimeError, "tokenization failed");
     VALUE result = rb_ary_new_capa(n);
     for (int i = 0; i < n; ++i) rb_ary_push(result, INT2NUM(ids[i]));
@@ -84,7 +89,7 @@ void citron_init_vocab(VALUE citron) {
     rb_undef_alloc_func(vocab_class);
     rb_define_singleton_method(mod, "open", vocab_open, 1);
     rb_define_singleton_method(mod, "close", vocab_close, 1);
-    rb_define_singleton_method(mod, "tokens", tokens, 2);
+    rb_define_singleton_method(mod, "tokens", tokens, -1);
     rb_define_singleton_method(mod, "piece", piece, 2);
     rb_define_singleton_method(mod, "eog?", eog, 2);
 }

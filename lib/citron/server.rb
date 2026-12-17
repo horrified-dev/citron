@@ -4,6 +4,7 @@ require 'webrick'
 require_relative '../citron'
 require_relative 'chat'
 require_relative 'prompt_cache'
+require_relative 'recall'
 
 module Citron
   class Server
@@ -86,8 +87,9 @@ module Citron
     end
 
     def initialize(path, context_size:, draft: nil, looped: nil, langfix: false, gpu_index: nil, cache_sessions: 4, cache_ram: 8192, cache_file: nil, mmproj: nil, mmproj_gpu: false,
-                   reasoning: Sampling::DEFAULT_EFFORT, seed: draft ? 42 : 1, max_output_tokens: nil, **sampling_options)
+                   reasoning: Sampling::DEFAULT_EFFORT, preserve_thinking: true, seed: draft ? 42 : 1, max_output_tokens: nil, **sampling_options)
       @reasoning, @seed, @max_output_tokens = reasoning, seed, max_output_tokens
+      @preserve_thinking = preserve_thinking
       @sampling_options = sampling_options
       @defaults = Sampling.new(reasoning: reasoning, draft: draft, **sampling_options)
       @model = GGUF.new(path)
@@ -98,6 +100,13 @@ module Citron
       @vocab = Vocab.open(path)
       @end_thinking = Vocab.tokens(@vocab, '</think>').fetch(0)
       @tool_start, @tool_end = %w[<tool_call> </tool_call>].map { |s| Vocab.tokens(@vocab,s).fetch(0) }
+      # The marks that a turn is found by in a tokenized prompt.
+      marks = %w[<think> <|im_start|> <|im_end|>].map { |s| Vocab.tokens(@vocab,s) }
+      if marks.all? { |ids| ids.size == 1 }
+        @think, @turn_open, @turn_close = marks.flatten
+        stamp = [@model.tensors.fetch('output.weight').dims.last,@think,@end_thinking,@turn_open,@turn_close].join(' ')
+        @recall = Recall.new(("#{cache_file}.turns" if cache_file), stamp: stamp)
+      end
       raise ArgumentError, 'image input cannot be combined with the three-pass adapter' if mmproj && looped
       raise ArgumentError, '--mmproj-gpu needs --mmproj' if mmproj_gpu && !mmproj
       # An encoder on the board loads here, before the model is fitted
@@ -109,6 +118,7 @@ module Citron
     end
 
     def close
+      @recall&.save
       @cache.close
       @vision&.close
       Vocab.close(@vocab)
@@ -198,13 +208,26 @@ module Citron
         effort = @reasoning
         effort = kwargs['enable_thinking'] ? 'high' : 'off' if kwargs.key?('enable_thinking')
         effort = data['reasoning_effort'] if data['reasoning_effort']
+        preserve = kwargs.fetch('preserve_thinking', @preserve_thinking)
+        preserve = true if preserve.nil?
+        raise ArgumentError, 'preserve_thinking must be boolean' unless [true,false].include?(preserve)
       end
       sampling = Sampling.new(reasoning: effort, draft: @draft, **@sampling_options.merge(options))
-      conversation = Chat.new(data['messages'], data.fetch('tools',[]), data.fetch('tool_choice','auto'), images: !!@vision) if chat
-      text = chat ? conversation.prompt(sampling) : data['prompt']
-      raise ArgumentError, 'expected a nonempty text prompt' unless text.is_a?(String) && !text.empty?
-      ids = Vocab.tokens(@vocab, text)
+      if chat
+        conversation = Chat.new(data['messages'], data.fetch('tools',[]), data.fetch('tool_choice','auto'), images: !!@vision, preserve: preserve)
+        # Control tokens are read in the marks of the protocol, never in the text of a message.
+        ids = conversation.segments(sampling).flat_map { |text,special| Vocab.tokens(@vocab,text,special) }
+      else
+        text = data['prompt']
+        raise ArgumentError, 'expected a nonempty text prompt' unless text.is_a?(String) && !text.empty?
+        ids = Vocab.tokens(@vocab, text)
+      end
       ids = @vision.splice(ids, conversation.images) if conversation && !conversation.images.empty?
+      if conversation && @recall
+        whole = recall(ids, conversation)
+        # A prompt that does not fit with its turns as they were generated is read as the client sent it.
+        ids = whole if whole.size < @capacity
+      end
       room = @capacity - ids.length
       raise ArgumentError, "prompt has #{ids.length} tokens with a context size of #{@capacity}" unless room.positive?
       marks = [(instructions_end(ids,conversation) if conversation)].compact
@@ -297,18 +320,56 @@ module Citron
       nil
     end
 
+    # Put the turns that this server generated back into a prompt as they were
+    # generated. A turn that a client returns with other reasoning stays as
+    # the client has it.
+    def recall(ids, conversation)
+      known = conversation.turns.to_h do |turn|
+        kept = @recall[turn.key]
+        [turn.index, (kept.tokens if kept && [nil,kept.reasoning].include?(turn.reasoning))]
+      end.compact
+      return ids if known.empty?
+      # The header is a turn of its own, before the first message.
+      first = ids.first == @turn_open ? 1 : 2
+      ids.slice_before(@turn_open).each_with_index.flat_map do |turn,i|
+        tokens = known[i-first]
+        open, close = turn.index(@think), turn.rindex(@turn_close)
+        next turn unless tokens && open && close && open < close
+        turn[0..open] + tokens + turn[close..]
+      end
+    end
+
+    # Keep a finished turn as it was generated, under the key that it has when
+    # a client returns it. `sent` is what the client was sent of it.
+    def remember(conversation, sent, calls, tokens)
+      # What `recall` puts back is one closed think block and no turn mark.
+      return unless tokens.count(@end_thinking) == 1 && (tokens & [@think,@turn_open,@turn_close]).empty?
+      reasoning = Chat.strip(sent[:reasoning_content])
+      @recall.remember(conversation.answer_key(sent[:content],calls), (Digest::SHA256.digest(reasoning) unless reasoning.empty?), tokens)
+    rescue ArgumentError
+      # A turn that the client could not return as it is has no key.
+      nil
+    end
+
     def run_completion(timings, ids, limit, seed, sampling, stops, conversation, thinking, reuse, cache_key, marks = [])
       field = thinking ? :reasoning_content : :content
-      emit = proc { |s| yield field,s }
+      # What the client is sent of the turn, its calls, and its tokens after `<think>`.
+      sent = {reasoning_content: +'', content: +''}
+      made = []
+      generated = thinking ? [] : [@end_thinking]
+      complete = false
+      emit = proc { |s| sent[field] << s; yield field,s }
       output = Output.new(stops, &emit)
       call_bytes = nil
       calls = 0
       reason = catch(:stop) do
         @cache.generate(ids, limit, sampling: sampling, seed: seed, reuse: reuse, key: cache_key, timings: timings, marks: marks) do |id|
+          generated << id
           timings.record_token
           if call_bytes && id == @tool_end
             body = call_bytes.force_encoding('UTF-8').scrub
             if (call = conversation.parse_call(body))
+              made << call
               yield :tool_calls, [call.merge(index: calls)]
               calls += 1
             else
@@ -334,12 +395,12 @@ module Citron
         output.finish
         if timings.predicted_n == limit
           'length'
-        elsif calls.positive?
-          'tool_calls'
         else
-          'stop'
+          complete = true
+          calls.positive? ? 'tool_calls' : 'stop'
         end
       end
+      remember(conversation, sent, made, generated) if complete && conversation && @recall
       [reason, {prompt_tokens: ids.size, prompt_tokens_details: {cached_tokens: @cache.cached_tokens},
                 completion_tokens: timings.predicted_n, total_tokens: ids.size + timings.predicted_n}]
     end

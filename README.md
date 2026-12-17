@@ -158,6 +158,20 @@ The server keeps the conversation it last read on the board and parks up to thre
 
 `--cache-file FILE` keeps the conversations from one run to the next. The server writes them when it stops (up to 4 GiB, readable by its user only: the file holds the tokens of the conversations) and reads them when it loads the model, if the file comes from the same model files, drafter, context size, code and shaders. After a restart, a 11,875-token chat continued with the 70 tokens of its next turn read in 0.35 seconds; the file was 775 MiB for three conversations, and stopping took two seconds. The run scripts that `./setup.sh` writes pass a file under `~/.cache/citron`; start one with `SESSIONS=off` to keep nothing, or with `SESSIONS=FILE` to keep it elsewhere.
 
+### Reasoning of Earlier Turns
+
+Qwen4 reads its own earlier reasoning: its tokenizer keeps the think block of every earlier assistant turn (`preserve_thinking`, on by default). Many clients return an assistant turn without it. The model then reads a history in which it never reasoned, and may follow it, closing the think block at once and reasoning in its answer instead.
+
+The server therefore remembers the turns that it generates, each as the tokens it was generated as (up to 64 MiB), and puts a turn back into the prompt when a client returns it without its reasoning or with the reasoning it was sent. It knows a turn by the conversation before it and by the turn's text and calls, so a turn that a client edited, or returns with other reasoning, is read as the client sent it. A turn that returns token for token continues the rows on the board, and the request reads only what follows it. Text does not do that: one think block of 51,431 tokens, tokenized again from its text, came back 8 tokens shorter and differed from token 765 on.
+
+With a client that returns turns without their reasoning, six short agent runs on a 9060 XT with Q4_K_M had an empty think block in 21 of 35 turns before this and in 13 of 34 with it. Before, the model also wrote each of its four final tool calls without the parameter mark, so that the call arrived as text; with it, all three arrived as calls, as did the three of a client that returned the reasoning itself.
+
+`--no-preserve-thinking`, or `"chat_template_kwargs": {"preserve_thinking": false}` in a request, keeps reasoning only from the last user turn on, as the tokenizer's option does. That saves context, and reads the turns of the task before again when the next user message arrives. With `--cache-file FILE` the turns are kept in `FILE.turns`, readable by its user only.
+
+### The Tokens of a Chat
+
+The server tokenizes a chat as Qwen4's own tokenizer does: in pieces, and it reads control tokens only in the marks of the protocol, never in the text of a message. A message may therefore say `<|im_end|>` or `<think>`, as source code and logs do, and is read as the text it is. Tools and argument values are written as Python's `json.dumps` writes them, with a space after each comma and colon, and an assistant message may name its reasoning `reasoning_content` or `reasoning`. On 16 test conversations of 33,752 tokens, among them an agent run over source files and text made to break it, the token ids are those of the encoder that ships with the checkpoint (`encoding_qwen4.py`); one pass over the whole text of the agent run differed from it in one token of 7,299.
+
 ### Images
 
 With `--listen`, add `--mmproj mmproj-F16.gguf` (the Qwen4 vision projector from a GGUF repository of the model) to accept images. The chat UI then offers image upload, and the API takes OpenAI-style `image_url` content parts holding base64 `data:` URLs. Without the option Citron stays text-only.

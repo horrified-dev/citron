@@ -62,6 +62,8 @@ parser = OptionParser.new do |opts|
           "board's memory (about 1.1 GiB of it, the default) or in system memory") do |memory|
     server_options[:mmproj_gpu] = memory == 'system' ? :system : true
   end
+  opts.on('--[no-]preserve-thinking', 'Keep the reasoning of earlier turns in the prompt (default on); without it,',
+          'reasoning stays only from the last user turn on') { |v| server_options[:preserve_thinking] = v }
   opts.on('--cache-sessions N', Integer, 'Cached sessions including the active one (default 4)') do |v|
     raise OptionParser::InvalidArgument, 'cache-sessions must be positive' unless v.positive?
     server_options[:cache_sessions] = v

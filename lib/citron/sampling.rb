@@ -4,7 +4,7 @@ module Citron
     DEFAULT_EFFORT = 'high'.freeze
     HISTORY = 64
     MAX_TOP_K = 64
-    attr_reader :temperature, :reasoning_temperature, :top_k, :top_p, :min_p, :presence_penalty, :repetition_penalty
+    attr_reader :temperature, :reasoning_temperature, :top_k, :top_p, :min_p, :presence_penalty, :repetition_penalty, :reasoning
 
     def self.for_prompt(text, raw_prompt: false, reasoning: nil, **options)
       raise ArgumentError, '--raw-prompt and --reasoning cannot be combined' if raw_prompt && reasoning

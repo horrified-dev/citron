@@ -105,6 +105,12 @@ module Citron
         block = [anchor]+proposals.map(&:first)
         rows = v.verify(block,minimum_keep:1)
         good,next_id,sampling = DFlash2.accept(proposals,rows,sampling,rng)
+        # A reply ends at its end token. Rows accepted after it would stand
+        # where the next turn goes, and a request that continues this reply
+        # could then not start from the reply's end.
+        if (last = proposals.first(good).index { |id,_| Vocab.eog?(vocab,id) })
+          good,next_id = last,proposals[last].first
+        end
         elapsed[:verify] += Process.clock_gettime(Process::CLOCK_MONOTONIC)-t
         t = Process.clock_gettime(Process::CLOCK_MONOTONIC)
         v.commit(1+good,defer:true)
