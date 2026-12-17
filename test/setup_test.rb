@@ -86,9 +86,88 @@ class SetupTest < Minitest::Test
     text = output.string
     assert_includes text, 'failed: the graphs need 13.900 GiB more device memory than the board has free'
     assert_includes text, 'None of them ran with these settings.'
-    assert_includes text, '(fastest)'
+    assert_includes text, '(recommended: the fastest)'
     assert_includes text, 'there is nothing to map'
     assert_equal 2, text.scan('page 4 of 6').size
+  end
+
+  # Pages one to six with the board stubbed, a 262K context and no images.
+  # `rest` are the answers from page four on. Returns the output and the script.
+  def wizard(candidates, trial, rest)
+    answers = (['1', '2', '1'] + rest).join("\n") + "\n"
+    output = StringIO.new
+    script = nil
+    Dir.mktmpdir do |root|
+      stubs = {settings: {}, remember: nil, models: [model], drafters: candidates, servers: [],
+               board: {free: 15 << 30, host: 16 << 30, vision_gpu: true}, trial: trial, missing_drafts: []}
+      run = stubs.reduce(-> { Setup::Wizard.new(Setup::Screen.new(StringIO.new(answers), output), root: root).run }) do |inner, (name, value)|
+        -> { Setup.stub(name, value) { inner.call } }
+      end
+      run.call
+      script = File.read(File.join(root, 'run_qwen4_35b_a3b_ud_iq3_xxs.sh'))
+    end
+    [output.string, script]
+  end
+
+  # The fastest drafter is recommended and the user takes any: here a larger
+  # file that was not timed, because the board is short, and is timed when
+  # it is chosen. One that then fails sends the user back to the list.
+  def test_page_four_recommends_the_fastest_and_lets_the_user_take_any_drafter
+    Dir.mktmpdir do |dir|
+      files = {'small.gguf' => 10, 'large.gguf' => 20, 'flash.gguf' => 5}.to_h { |name, size| [name, File.join(dir, name).tap { |path| File.write(path, 'x'*size) }] }
+      small, large = %w[small.gguf large.gguf].map { |name| Setup::Drafter.new(:mtp, files[name], "MTP block #{name}") }
+      flash = Setup::Drafter.new(:dflash2, files['flash.gguf'], 'DFlash2 flash.gguf')
+      none = Setup::Drafter.new(:none, nil, 'no drafter')
+      speeds = {flash => 110.0, small => 90.0, large => 85.0, none => 70.0}
+      timed = []
+      trial = lambda do |config, usage: nil, &block|
+        timed << config.drafter
+        Setup::Result.new(config.drafter, speeds.fetch(config.drafter), [['code', 99.0]], Setup::Offload.new(500, 0.6, 1.0), nil)
+      end
+      # Page four: the fourth line is the file that was not timed. Page five: keep the shipped map.
+      text, script = wizard([flash, large, small, none], trial, ['4', '3', '', 'n'])
+      assert_equal [flash, small, none, large], timed
+      assert_match(/1\) DFlash2 flash.gguf +110.0 tok\/s  \(recommended: the fastest\)/, text)
+      assert_match(/4\) MTP block large.gguf +not timed yet/, text)
+      assert_includes script, %(DRAFT="#{files['large.gguf']}")
+      assert_includes script, 'drafter   MTP block large.gguf, 85 tok/s in calibration'
+
+      failing = lambda do |config, usage: nil, &block|
+        next Setup::Result.new(config.drafter, nil, nil, nil, 'the graphs need 0.400 GiB more device memory than the board has free') if config.drafter == large
+        trial.call(config)
+      end
+      text, script = wizard([flash, large, small, none], failing, ['4', '2', '3', '', 'n'])
+      assert_includes text, 'It does not run with these settings. Choose another.'
+      assert_includes script, %(DRAFT="#{files['small.gguf']}")
+    end
+  end
+
+  # The new expert map may put another drafter ahead. Setup says so and asks,
+  # and only someone who took the recommended drafter on page four.
+  def test_page_five_asks_before_it_changes_the_drafter
+    mtp = Setup::Drafter.new(:mtp, '/data/mtp.gguf', 'MTP block mtp.gguf')
+    flash = Setup::Drafter.new(:dflash2, '/data/flash.gguf', 'DFlash2 flash.gguf')
+    results = [Setup::Result.new(mtp, 90.0, [], nil, nil), Setup::Result.new(flash, 88.0, [], nil, nil)]
+    recheck = lambda do |answer, recommended:, speed: 100.0|
+      config = Setup::Config.new(model: model, context: 262_144, drafter: mtp, results: results, speed: 92.0, recommended: recommended)
+      output = StringIO.new
+      wizard = Setup::Wizard.new(Setup::Screen.new(StringIO.new(answer), output), root: Dir.tmpdir)
+      wizard.instance_variable_set(:@config, config)
+      trials = 0
+      Setup.stub(:trial, ->(trial, usage: nil) { trials += 1; Setup::Result.new(trial.drafter, speed, [], nil, nil) }) { wizard.send(:recheck, '/tmp/usage.bin') }
+      [config, output.string, trials]
+    end
+    config, text, = recheck.("2\n", recommended: true)
+    assert_equal mtp, config.drafter
+    assert_includes text, 'more than 5% faster than MTP block mtp.gguf with the new map'
+    assert_match(/1\) DFlash2 flash.gguf +100.0 tok\/s  \(recommended now\)/, text)
+    config, = recheck.("\n", recommended: true)
+    assert_equal [flash, 100.0], [config.drafter, config.speed]
+    config, text, = recheck.('', recommended: true, speed: 93.0)
+    assert_equal mtp, config.drafter
+    assert_includes text, 'MTP block mtp.gguf is still the one recommended'
+    config, text, trials = recheck.('', recommended: false)
+    assert_equal [mtp, '', 0], [config.drafter, text, trials]
   end
 
   def test_the_offload_line_of_a_server_log_is_read
@@ -415,10 +494,12 @@ class SetupTest < Minitest::Test
       assert File.exist?(File.join(dir, Setup::DRAFTS[1][0]))
     end
     text = output.string
-    assert_includes text, 'Downloading 2 drafter files (2.4 GiB) into draft/'
+    assert_includes text, 'Downloading 4 drafter files (3.5 GiB) into draft/'
+    assert_match(/Qwen4-35B-A3B-DFlash2-Q4_K_M\.gguf +0\.4 GiB +done/, text)
     assert_match(/Qwen4-35B-A3B-DFlash2-Q8_0\.gguf +0\.5 GiB +done/, text)
     assert_match(/mtp-Qwen4-35B-A3B-Q8_0\.gguf +1\.9 GiB +not downloaded: the server answered 503/, text)
-    assert_equal 3, Setup::DRAFTS.size
+    assert_match(/Qwen4-35B-A3B-DFlash2-BF16\.gguf +0\.7 GiB +done/, text)
+    assert_equal 5, Setup::DRAFTS.size
     Setup::DRAFTS.each { |_, _, sha256| assert_match(/\A\h{64}\z/, sha256) }
   end
 

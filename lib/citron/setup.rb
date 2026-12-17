@@ -30,12 +30,15 @@ module Citron
     MAP_TOKENS = 8_000
     # Ready-made drafter files for Qwen4-35B-A3B, which page four keeps in
     # draft/: the model's current MTP block in two sizes and the DFlash2
-    # drafter, as [name, bytes, SHA-256].
+    # drafter in three, as [name, bytes, SHA-256]. They are fetched in this
+    # order, the smallest file of each kind first.
     DRAFT_REPO = 'https://huggingface.co/pinkpink96/Qwen4-35B-A3B-MTP-DFlash2-GGUF'
     DRAFTS = [
       ['mtp-Qwen4-35B-A3B-Q4_K.gguf', 1_207_308_032, '10363923316e9f9735a982f4c586e6c81d069c8e5cd94b484a1915a4e1e4cc4b'],
+      ['Qwen4-35B-A3B-DFlash2-Q4_K_M.gguf', 423_874_784, 'd850d5d12bc7a1db240d1c40b49f2fae74bd10ac081eed5018fba4361c9457c9'],
       ['Qwen4-35B-A3B-DFlash2-Q8_0.gguf', 550_808_832, '7edcdaf1c20aa629e2638fbde50310db5f560aa3dabb863cddf47e7bd185ef18'],
-      ['mtp-Qwen4-35B-A3B-Q8_0.gguf', 2_005_577_472, '0a1ed0007c21dcf67b75857e9c8564ff138236ce5b5e4460706c4350cf1e7422']
+      ['mtp-Qwen4-35B-A3B-Q8_0.gguf', 2_005_577_472, '0a1ed0007c21dcf67b75857e9c8564ff138236ce5b5e4460706c4350cf1e7422'],
+      ['Qwen4-35B-A3B-DFlash2-BF16.gguf', 801_485_024, 'd38c04aaa77226f653678aa95dcfab5bd29aa440ebde0b72cd590881c5c9b912']
     ].freeze
     # The DFlash2 files that Citron reads, as DraftGraph checks them (this
     # file stays clear of the GPU library): the type of the matrices, and the
@@ -73,7 +76,8 @@ module Citron
     Drafter = Struct.new(:kind, :path, :label)
     Offload = Struct.new(:experts, :gib, :share)
     Result = Struct.new(:drafter, :speed, :runs, :offload, :error)
-    Config = Struct.new(:model, :context, :vision, :projector, :drafter, :usage, :results, :offload, :speed, keyword_init: true)
+    # `recommended` is whether the drafter is the one that calibration put first.
+    Config = Struct.new(:model, :context, :vision, :projector, :drafter, :usage, :results, :offload, :speed, :recommended, keyword_init: true)
     # Where each choice encodes images, and what the two on the GPU add to the command.
     ENCODER = {cpu: 'on the CPU', gpu: 'on the GPU', gpu_system: 'on the GPU from system memory'}.freeze
     GPU_ENCODER = {gpu: '--mmproj-gpu', gpu_system: '--mmproj-gpu=system'}.freeze
@@ -969,13 +973,14 @@ module Citron
         say 'A drafter guesses a few tokens ahead and the model checks them in one pass. Which one is'
         say 'fastest depends on the board and on the settings so far, so each is timed on the same'
         say 'three requests (code, an explanation, plain chat) with the server\'s default sampling.'
+        say 'The fastest is the one recommended; which one to use is your choice.'
         say
         draft = File.join(@root, 'draft')
         download(draft)
         dirs = [draft] + Setup.model_dirs(@extra + [File.join(ROOT, 'exp'), File.dirname(@config.model.path)])
         candidates = Setup.drafters(@config.model, dirs.uniq)
         @gpu = claim_board
-        @config.results = nil
+        @config.results = @config.recommended = nil
         if @gpu
           @board = nil
           free, total = board[:free], Setup.board_total
@@ -1021,13 +1026,34 @@ module Citron
         end
         close = ranked[1] && ranked[1].speed > 0.95*best.speed
         say 'The first two are within 5%, which is the difference between two runs of the same one.' if close
+        say 'A drafter that failed above does not run with these settings and is not listed.' if results.any?(&:error)
         say
-        options = ranked.map.with_index { |result, i| format('%-42s %6.1f tok/s%s', result.drafter.label, result.speed, i.zero? ? '  (fastest)' : '') }
-        choice = @screen.choose('Drafter', options)
+        # Every drafter that may run can be chosen. One that was not timed
+        # is timed when it is chosen, so that the next pages know what it costs.
+        untimed = candidates-results.map(&:drafter)
+        picked = nil
+        until picked
+          options = ranked.map.with_index { |result, i| format('%-42s %6.1f tok/s%s', result.drafter.label, result.speed, i.zero? ? '  (recommended: the fastest)' : '') } +
+                    untimed.map { |drafter| format('%-42s not timed yet', drafter.label) }
+          choice = @screen.choose('Drafter', options)
+          if choice < ranked.size
+            picked = ranked[choice]
+          else
+            say
+            result = time.call(untimed.delete_at(choice-ranked.size))
+            results << result
+            say
+            if result.error
+              say 'It does not run with these settings. Choose another.'
+              say
+            else
+              picked = result
+            end
+          end
+        end
         @config.results = results
-        @config.drafter = ranked[choice].drafter
-        @config.offload = ranked[choice].offload
-        @config.speed = ranked[choice].speed
+        @config.drafter, @config.offload, @config.speed = picked.drafter, picked.offload, picked.speed
+        @config.recommended = picked.speed >= best.speed
         :next
       end
 
@@ -1122,19 +1148,26 @@ module Citron
         say 'Citron uses the map that ships with it.'
       end
 
-      # The map changes what a drafter's guesses cost, so time the runner-up
-      # of the calibration again and take it if it now leads clearly.
+      # The map changes what a drafter's guesses cost, so the runner-up of the
+      # calibration is timed again. The drafter stays the user's choice: one
+      # who took the recommended drafter is told when the map recommends the
+      # other, and decides. One who chose another drafter is not asked again.
       def recheck(path)
+        return unless @config.recommended
         runner = @config.results.select { |result| result.speed && result.drafter != @config.drafter }.max_by(&:speed) or return
         @screen.progress("Checking the runner-up, #{runner.drafter.label}: loading, ")
         result = Setup.trial(@config.dup.tap { |config| config.drafter = runner.drafter }, usage: path)
         return say("failed: #{result.error}") if result.error
-        if result.speed > 1.05*@config.speed
-          say format('%.1f tok/s: more than 5%% faster, so it takes over.', result.speed)
-          @config.drafter, @config.offload, @config.speed = runner.drafter, result.offload || @config.offload, result.speed
-        else
-          say format('%.1f tok/s: %s stays.', result.speed, @config.drafter.label)
+        unless result.speed > 1.05*@config.speed
+          say format('%.1f tok/s: %s is still the one recommended.', result.speed, @config.drafter.label)
+          return
         end
+        say format('%.1f tok/s: more than 5%% faster than %s with the new map.', result.speed, @config.drafter.label)
+        say
+        options = [format('%-42s %6.1f tok/s  (recommended now)', runner.drafter.label, result.speed),
+                   format('%-42s %6.1f tok/s  (your choice on page 4)', @config.drafter.label, @config.speed)]
+        return unless @screen.choose('Drafter', options).zero?
+        @config.drafter, @config.offload, @config.speed = runner.drafter, result.offload || @config.offload, result.speed
       end
 
       def save
