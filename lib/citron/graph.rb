@@ -125,9 +125,13 @@ module Citron
         upload_extra_parameters(arena)
         unless @owner
           File.open(@model.path, 'rb') do |io|
+            ahead = Weights::ReadAhead.new(@model.path, @weights.each_value.map { |_, t, _| t })
             @weights.each_value do |offset, t, expand|
               Weights.load(io, t, arena + offset * 4, expand, tile_words: weight_layout(t))
+              ahead.passed(t)
             end
+          ensure
+            ahead&.stop
           end
         end
         arena[@table_offset*4, @tables.bytesize] = @tables

@@ -61,6 +61,81 @@ module Citron
       end
     end
 
+    def self.bytes(tensor) = row_size(tensor) * tensor.dims.drop(1).reduce(1, :*)
+
+    # Reads the tensors that a loader is about to read, a bounded distance
+    # ahead of it and on several threads, so that they are in the page cache
+    # when it gets to them. One sequential reader gets 1.1 GB/s from a drive
+    # that delivers 3.4 GB/s; posix_fadvise(WILLNEED) changes nothing there.
+    class ReadAhead
+      LEAD = 1 << 30
+      PIECE = 8 << 20
+      READERS = 8
+      # A piece that comes faster than this many bytes a second was in the
+      # page cache; of the pieces after it, one in SAMPLE is then tried.
+      CACHED = 1.5e9
+      SAMPLE = 16
+
+      def initialize(path, tensors, lead: LEAD, readers: READERS, &read)
+        @pieces = tensors.flat_map do |tensor|
+          bytes = Weights.bytes(tensor)
+          (0...bytes).step(PIECE).map { |at| [tensor.offset + at, [PIECE, bytes - at].min] }
+        end
+        @lead, @passed, @queued, @next, @skip, @stopped = lead, 0, 0, 0, 0, false
+        @read = read || ->(io, offset, bytes, buffer) { io.pread(bytes, offset, buffer) }
+        @lock, @moved = Mutex.new, ConditionVariable.new
+        @threads = readers.times.map { Thread.new { run(path) } }
+      end
+
+      # The loader has read this tensor.
+      def passed(tensor)
+        @lock.synchronize do
+          @passed += Weights.bytes(tensor)
+          @moved.broadcast
+        end
+      end
+
+      def stop
+        @lock.synchronize do
+          @stopped = true
+          @moved.broadcast
+        end
+        @threads.each(&:join)
+      end
+
+      private
+
+      # The next piece to read, once the loader is near enough; nil at the end.
+      def take
+        @lock.synchronize do
+          loop do
+            @moved.wait(@lock) until @stopped || @next == @pieces.size || @queued - @passed < @lead
+            return if @stopped || @next == @pieces.size
+            piece = @pieces[@next]
+            @next += 1
+            @queued += piece.last
+            return piece if @skip.zero?
+            @skip -= 1
+          end
+        end
+      end
+
+      def run(path)
+        buffer = String.new(capacity: PIECE)
+        File.open(path, 'rb') do |io|
+          while (piece = take)
+            offset, bytes = piece
+            started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+            @read.call(io, offset, bytes, buffer)
+            seconds = Process.clock_gettime(Process::CLOCK_MONOTONIC) - started
+            @lock.synchronize { @skip = SAMPLE - 1 } if bytes > seconds * CACHED
+          end
+        end
+      rescue SystemCallError, EOFError
+        # The loader reads the file either way, and reports what is wrong with it.
+      end
+    end
+
     def self.decoder(tensor)
       type = GGUF::TYPES.index(tensor.type)
       ->(input, output, count) { dequantize(type, input, output, count) }
