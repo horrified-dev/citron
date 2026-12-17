@@ -35,6 +35,14 @@ module Citron
       @model, @vocab, @capacity, @draft, @gpu_index = model, vocab, capacity, draft, gpu_index
     end
 
+    # Load the graphs, and the sessions of an earlier run, before a request
+    # needs them. True when this call loaded them.
+    def load(sampling)
+      return false if @target
+      bind(sampling)
+      true
+    end
+
     def close
       save if @store && @target
       @parked.clear

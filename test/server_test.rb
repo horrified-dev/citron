@@ -51,6 +51,21 @@ class ServerTest < Minitest::Test
     [res.status,res.body]
   end
 
+  def test_the_model_loads_ahead_of_the_first_request
+    loads = []
+    @cache.define_singleton_method(:load) { |sampling| loads << sampling; loads.size == 1 }
+    @server.instance_variable_set(:@defaults, :defaults)
+    _, err = capture_io { 2.times { @server.load } }
+    assert_equal [:defaults, :defaults], loads
+    assert_equal 1, err.scan('citron: ready, the model loaded in').size
+
+    # A board that is still taken leaves the load to the first request.
+    @cache.define_singleton_method(:load) { |_| raise 'no memory on the board' }
+    _, err = capture_io { @server.load }
+    assert_includes err, 'did not load at the start (no memory on the board)'
+    refute @server.instance_variable_get(:@slot).locked?
+  end
+
   def test_a_request_without_a_seed_gets_one_of_its_own
     @server.instance_variable_set(:@seed, nil)
     messages = [{role: 'user', content: 'Hi'}]

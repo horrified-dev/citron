@@ -83,8 +83,12 @@ module Citron
       yield server if block_given?
       url_host = host.include?(':') ? "[#{host}]" : host
       warn "Citron chat UI at http://#{url_host}:#{port}/"
+      # The model loads now and not with the first request, which would wait
+      # for it. A request that arrives meanwhile waits its turn.
+      loading = Thread.new { app.load }
       server.start
     ensure
+      loading&.join
       app&.close
     end
 
@@ -117,6 +121,19 @@ module Citron
       @cache = PromptCache.new(@model,@vocab,@capacity,draft:draft,looped:looped,langfix:langfix,gpu_index:gpu_index,sessions:cache_sessions,ram_mib:cache_ram,vision:@vision,store:cache_file)
       @slot = Mutex.new
       @created = Time.now.to_i
+    end
+
+    # Load the model, and the conversations of an earlier run, ahead of the
+    # first request.
+    def load
+      @slot.synchronize do
+        started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+        next unless @cache.load(@defaults)
+        warn format('citron: ready, the model loaded in %.1f s', Process.clock_gettime(Process::CLOCK_MONOTONIC)-started)
+      end
+    rescue StandardError => e
+      # As when another program still holds the board: the first request tries again.
+      warn "citron: the model did not load at the start (#{e.message}); the first request loads it"
     end
 
     def close
